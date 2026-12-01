@@ -177,7 +177,7 @@ def test_default_app_lifespan_runs_sqlite_outbox_runtime(
 def test_architecture_decision_routes_fail_closed_when_token_is_not_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("VAOS_API_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("VAOS_API_CREDENTIALS", raising=False)
     client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
     response = client.get(
         "/api/v1/architecture-decisions",
@@ -190,7 +190,10 @@ def test_architecture_decision_routes_fail_closed_when_token_is_not_configured(
 def test_architecture_decision_routes_reject_missing_bearer_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VAOS_API_BEARER_TOKEN", "test-secret")
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        '[{"token":"unit-test-token-00000000000000000000000000000000","subject":"reader","roles":["reader"]}]',
+    )
     client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
     response = client.get(
         "/api/v1/architecture-decisions",
@@ -211,7 +214,10 @@ def test_architecture_decision_api_create_and_read_end_to_end(
     from src.bootstrap.architecture_decisions import build_architecture_decision_api_context
     from src.core.config import AppConfig
 
-    monkeypatch.setenv("VAOS_API_BEARER_TOKEN", "integration-test-token")
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        '[{"token":"integration-test-token-00000000000000000000000000000000","subject":"test-user","roles":["reader","proposer","reviewer"]}]',
+    )
     database_path = tmp_path / "decision-api.db"
 
     async def context_factory():
@@ -223,7 +229,9 @@ def test_architecture_decision_api_create_and_read_end_to_end(
 
     with TestClient(api_main.create_app(context_factory=context_factory)) as client:
         repository_id = "00000000-0000-0000-0000-000000000123"
-        headers = {"Authorization": "Bearer integration-test-token"}
+        headers = {
+            "Authorization": "Bearer integration-test-token-00000000000000000000000000000000"
+        }
         created = client.post(
             "/api/v1/architecture-decisions",
             headers=headers,
@@ -232,10 +240,10 @@ def test_architecture_decision_api_create_and_read_end_to_end(
                 "title": "Use SQLite for local state",
                 "context": "The local runtime needs durable storage.",
                 "decision": "Use SQLite.",
-                "proposed_by": "test-suite",
             },
         )
         assert created.status_code == 201, created.text
+        assert created.json()["proposed_by"] == "test-user"
         decision_id = created.json()["id"]
         fetched = client.get(f"/api/v1/architecture-decisions/{decision_id}", headers=headers)
         assert fetched.status_code == 200
@@ -245,7 +253,6 @@ def test_architecture_decision_api_create_and_read_end_to_end(
             headers=headers,
             json={
                 "expected_version": 1,
-                "actor": "reviewer",
                 "reason": "The proposal needs more evidence.",
                 "reference": "test-review-001",
             },
@@ -269,7 +276,10 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
     from src.bootstrap.architecture_decisions import build_architecture_decision_api_context
     from src.core.config import AppConfig
 
-    monkeypatch.setenv("VAOS_API_BEARER_TOKEN", "integration-test-token")
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        '[{"token":"integration-test-token-00000000000000000000000000000000","subject":"test-user","roles":["reader","proposer","reviewer"]}]',
+    )
     database_path = tmp_path / "decision-api-lifecycle.db"
 
     async def context_factory():
@@ -281,7 +291,9 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
 
     with TestClient(api_main.create_app(context_factory=context_factory)) as client:
         repository_id = "00000000-0000-0000-0000-000000000321"
-        headers = {"Authorization": "Bearer integration-test-token"}
+        headers = {
+            "Authorization": "Bearer integration-test-token-00000000000000000000000000000000"
+        }
         proposal = client.post(
             "/api/v1/architecture-decisions",
             headers=headers,
@@ -290,7 +302,6 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
                 "title": "Initial storage decision",
                 "context": "The service needs durable local state.",
                 "decision": "Use SQLite.",
-                "proposed_by": "test-suite",
             },
         )
         assert proposal.status_code == 201, proposal.text
@@ -301,7 +312,6 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
             headers=headers,
             json={
                 "expected_version": 1,
-                "actor": "reviewer",
                 "rationale": "The local deployment needs a durable store.",
                 "reference": "review-accept-001",
                 "expected_package_path": ["src", "storage"],
@@ -315,7 +325,6 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
             headers=headers,
             json={
                 "expected_version": 1,
-                "actor": "reviewer",
                 "reason": "Stale update must fail.",
                 "reference": "review-stale-001",
             },
@@ -330,9 +339,7 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
                 "title": "Revised storage decision",
                 "context": "The service now requires a revised storage policy.",
                 "decision": "Use SQLite with a transactional outbox.",
-                "proposed_by": "test-suite",
                 "expected_version": 2,
-                "actor": "reviewer",
                 "rationale": "The revised design includes reliable event delivery.",
                 "reason": "The original decision does not cover event delivery.",
                 "reference": "review-replace-001",
@@ -353,7 +360,6 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
             headers=headers,
             json={
                 "expected_version": 2,
-                "actor": "reviewer",
                 "reason": "The revised decision is no longer valid.",
                 "reference": "review-revoke-001",
             },
@@ -375,3 +381,53 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
             ).fetchall()
         ]
     assert sorted(event_types) == sorted(["accepted", "replaced", "revoked"])
+
+
+def test_reader_cannot_create_decisions_and_client_cannot_choose_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    token = "reader-only-token-00000000000000000000000000000000"
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        json.dumps([{"token": token, "subject": "read-only-user", "roles": ["reader"]}]),
+    )
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.post(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "repository_id": "00000000-0000-0000-0000-000000000456",
+            "title": "Unauthorized proposal",
+            "context": "This user must not create decisions.",
+            "decision": "Reject this operation.",
+        },
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "forbidden"
+
+
+def test_api_rejects_caller_supplied_audit_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    token = "proposal-token-00000000000000000000000000000000"
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        json.dumps([{"token": token, "subject": "trusted-user", "roles": ["proposer"]}]),
+    )
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.post(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "repository_id": "00000000-0000-0000-0000-000000000457",
+            "title": "Forged identity",
+            "context": "The caller attempts to set the audit identity.",
+            "decision": "Reject caller-controlled actor fields.",
+            "proposed_by": "forged-user",
+        },
+    )
+    assert response.status_code == 422
