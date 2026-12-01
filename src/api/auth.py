@@ -6,8 +6,10 @@ import hmac
 import json
 import logging
 import os
+import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -25,18 +27,28 @@ class Principal:
 
 
 def _credentials() -> list[dict[str, Any]]:
-    raw = os.environ.get("VAOS_API_CREDENTIALS", "").strip()
-    if not raw:
-        raise HTTPException(
-            503,
-            detail={
-                "code": "api_auth_not_configured",
-                "message": "API credentials are not configured",
-            },
+    inline = os.environ.get("VAOS_API_CREDENTIALS", "").strip()
+    credentials_file = os.environ.get("VAOS_API_CREDENTIALS_FILE", "").strip()
+    if bool(inline) == bool(credentials_file):
+        configured = bool(inline or credentials_file)
+        code = "api_auth_configuration_invalid" if configured else "api_auth_not_configured"
+        message = (
+            "Configure exactly one credential source"
+            if configured
+            else "API credentials are not configured"
         )
+        raise HTTPException(503, detail={"code": code, "message": message})
     try:
+        raw = inline
+        if credentials_file:
+            path = Path(credentials_file)
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Credential file must be a regular, non-symlink file")
+            if os.name != "nt" and stat.S_IMODE(path.stat().st_mode) & 0o077:
+                raise ValueError("Credential file permissions must not grant group or other access")
+            raw = path.read_text(encoding="utf-8")
         records = json.loads(raw)
-        if not isinstance(records, list) or not records:
+        if not isinstance(records, list) or (not records and not credentials_file):
             raise ValueError
         seen: set[str] = set()
         for item in records:
@@ -67,7 +79,7 @@ def _credentials() -> list[dict[str, Any]]:
                 raise ValueError
             seen.add(token)
         return records
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
         raise HTTPException(
             503,
             detail={

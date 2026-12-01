@@ -540,3 +540,122 @@ def test_non_admin_cannot_use_wildcard_repository_scope(
     )
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "api_auth_configuration_invalid"
+
+
+def test_api_authentication_reads_credentials_from_protected_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import os
+
+    token = "file-backed-reader-token-00000000000000000000000000000000"
+    credentials_path = tmp_path / "api-credentials.json"
+    credentials_path.write_text(
+        json.dumps(
+            [
+                {
+                    "token": token,
+                    "subject": "file-reader",
+                    "roles": ["reader"],
+                    "repositories": ["00000000-0000-0000-0000-000000000111"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    if os.name != "nt":
+        credentials_path.chmod(0o600)
+    monkeypatch.delenv("VAOS_API_CREDENTIALS", raising=False)
+    monkeypatch.setenv("VAOS_API_CREDENTIALS_FILE", str(credentials_path))
+    from src.api.auth import authenticate
+
+    principal = asyncio.run(authenticate(authorization=f"Bearer {token}"))
+    assert principal.subject == "file-reader"
+    assert principal.repositories == frozenset({"00000000-0000-0000-0000-000000000111"})
+
+
+def test_api_authentication_rejects_credentials_file_with_weak_posix_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import os
+
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits are not available on Windows")
+    credentials_path = tmp_path / "api-credentials.json"
+    credentials_path.write_text(
+        json.dumps(
+            [
+                {
+                    "token": "weak-permissions-token-00000000000000000000000000000000",
+                    "subject": "weak-reader",
+                    "roles": ["reader"],
+                    "repositories": ["00000000-0000-0000-0000-000000000111"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    credentials_path.chmod(0o644)
+    monkeypatch.delenv("VAOS_API_CREDENTIALS", raising=False)
+    monkeypatch.setenv("VAOS_API_CREDENTIALS_FILE", str(credentials_path))
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": "Bearer weak-permissions-token-00000000000000000000000000000000"},
+        params={"repository_id": "00000000-0000-0000-0000-000000000111"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "api_auth_configuration_invalid"
+
+
+def test_api_authentication_rejects_two_configured_credential_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        '[{"token":"inline-token-00000000000000000000000000000000","subject":"inline","roles":["reader"],"repositories":["00000000-0000-0000-0000-000000000111"]}]',
+    )
+    monkeypatch.setenv("VAOS_API_CREDENTIALS_FILE", "C:/protected/api-credentials.json")
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": "Bearer inline-token-00000000000000000000000000000000"},
+        params={"repository_id": "00000000-0000-0000-0000-000000000111"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "api_auth_configuration_invalid"
+
+
+def test_file_credential_revocation_takes_effect_on_next_authentication(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from fastapi import HTTPException
+    from src.api.auth import authenticate
+
+    token = "revocable-file-token-00000000000000000000000000000000"
+    credentials_path = tmp_path / "api-credentials.json"
+    record = {
+        "token": token,
+        "subject": "revocable-reader",
+        "roles": ["reader"],
+        "repositories": ["00000000-0000-0000-0000-000000000111"],
+    }
+    credentials_path.write_text(json.dumps([record]), encoding="utf-8")
+    if __import__("os").name != "nt":
+        credentials_path.chmod(0o600)
+    monkeypatch.delenv("VAOS_API_CREDENTIALS", raising=False)
+    monkeypatch.setenv("VAOS_API_CREDENTIALS_FILE", str(credentials_path))
+
+    first = asyncio.run(authenticate(authorization=f"Bearer {token}"))
+    assert first.subject == "revocable-reader"
+
+    credentials_path.write_text("[]", encoding="utf-8")
+    if __import__("os").name != "nt":
+        credentials_path.chmod(0o600)
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(authenticate(authorization=f"Bearer {token}"))
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail["code"] == "unauthorized"

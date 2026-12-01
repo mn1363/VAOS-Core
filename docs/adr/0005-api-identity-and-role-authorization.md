@@ -11,7 +11,7 @@ ADR 0004 introduced one shared bearer secret and accepted caller-supplied actor 
 ## Decision
 
 1. Replace `VAOS_API_BEARER_TOKEN` with `VAOS_API_CREDENTIALS`, a JSON array of credential records. Each record contains `token`, `subject`, `roles`, and `repositories`. The `repositories` list contains UUIDs that identify allowed repositories. The wildcard `*` grants access to all repositories and is valid only for a credential with the `admin` role.
-2. Require each token to contain at least 32 characters. Reject duplicate tokens, blank subjects, empty role lists, unknown roles, malformed JSON, and empty credential sets. Fail closed with HTTP 503 when configuration is absent or invalid.
+2. Require each token to contain at least 32 characters. Reject duplicate tokens, blank subjects, empty role lists, unknown roles, malformed JSON, and invalid credential sets. A protected file may contain an empty array after all credentials are revoked. Fail closed with HTTP 503 when configuration is absent or invalid.
 3. Compare supplied tokens with configured tokens by using constant-time comparison. Never log tokens or include them in errors.
 4. Resolve the audit actor from the matched server-side `subject`. Remove `actor` and `proposed_by` from request schemas. A caller cannot select its own audit identity.
 5. Define roles: `reader` can list and retrieve decisions; `proposer` can create proposals; `reviewer` can accept, reject, revoke, and replace decisions; `admin` bypasses these role checks.
@@ -30,9 +30,9 @@ Example configuration shape (use secret storage; do not commit real values):
 ## Consequences and limits
 
 - Existing `VAOS_API_BEARER_TOKEN` configuration is no longer accepted. Operators must migrate to `VAOS_API_CREDENTIALS`.
-- The credential list is loaded from the process environment on each request. Remove a credential record to revoke its token. The running process must receive the updated environment value; a service restart is the normal operational method.
+- Credentials are loaded on each request. For file-backed credentials, atomic file replacement applies on the next request and supports immediate revocation. Inline environment credentials require the process environment to be updated.
 - Repository access is scoped per credential. An external identity provider, short-lived tokens, rate limiting, and separation-of-duties rules remain future work.
-- Credentials must be supplied through a protected secret manager or protected process environment. Do not store them in YAML or source control.
+- Credentials must be supplied through a protected secret manager, protected process environment, or a protected credential file. Do not store them in YAML or source control.
 - This is a first-party credential registry, not OAuth2 or OpenID Connect.
 
 ## Supersession

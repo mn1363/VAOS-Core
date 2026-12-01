@@ -18,7 +18,7 @@ Global roles alone do not prevent a user from reading or changing decisions in a
 6. Replacement checks access to both the existing decision repository and the requested replacement repository.
 7. Missing decisions return HTTP 404. Insufficient repository scope returns HTTP 403.
 8. The API logs authentication and repository access outcomes. It never logs bearer tokens.
-9. Credential removal revokes the token after the running process receives the updated environment value. Restarting the service is the normal operational method.
+9. For file-backed credentials, removing a record and atomically replacing the protected file revokes the token on the next request.
 
 ## Example
 
