@@ -20,7 +20,8 @@ $directoryAclArgs = @(
     $directory,
     "/inheritance:r",
     "/grant:r",
-    "$($ServiceIdentity):(OI)(CI)(M)",
+    "$($ServiceIdentity):(OI)(CI)(RX)",
+    "BUILTIN\Administrators:(OI)(CI)(F)",
     "SYSTEM:(OI)(CI)(F)"
 )
 $fileAclArgs = @(
@@ -28,6 +29,7 @@ $fileAclArgs = @(
     "/inheritance:r",
     "/grant:r",
     "$($ServiceIdentity):(R)",
+    "BUILTIN\Administrators:(F)",
     "SYSTEM:(F)"
 )
 

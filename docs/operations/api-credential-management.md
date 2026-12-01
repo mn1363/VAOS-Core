@@ -30,7 +30,7 @@ Run the following command from an elevated PowerShell session. Replace the file 
 
     .\scripts\Protect-VaosApiCredentials.ps1 -CredentialFile 'C:\ProgramData\VAOS\secrets\api-credentials.json' -ServiceIdentity 'DOMAIN\vaos-service'
 
-Use a dedicated secret directory. The script disables inherited ACL entries on that directory and the file. It grants Modify access to the named service identity on the directory, read access to the file, and full control to SYSTEM. Confirm that the service runs as the identity supplied to the script. Do not use a guessed service identity.
+Use a dedicated secret directory. The script disables inherited ACL entries on that directory and the file. It grants read/traverse access to the service identity, full control to BUILTIN\Administrators and SYSTEM, and read access to the file for the service identity. The API service cannot change its own credential file. Confirm that the service runs as the identity supplied to the script. Do not use a guessed service identity.
 
 Set VAOS_API_CREDENTIALS_FILE in the API process environment to the protected file path. Do not also set VAOS_API_CREDENTIALS.
 
@@ -55,6 +55,6 @@ On POSIX systems, the credential file must not grant access to group or other us
 
 - The API does not store tokens in its database.
 - The API does not generate or rotate tokens automatically.
-- The deployment operator owns backup, ACL, rotation, and revocation.
+- The deployment operator owns backup, ACL, rotation, and revocation. Run file rotation from an elevated operator account; do not grant the API service write access to its credential file.
 - Security logs must go to protected storage.
 - The Windows ACL script must be run with the actual service identity. It has not been applied to a live credential file in this repository because no production token or service identity has been supplied.

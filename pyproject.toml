@@ -9,6 +9,7 @@ dependencies = [
     "qdrant-client>=1.9,<1.10",
     "fastapi>=0.141.1",
     "uvicorn>=0.52.4",
+    "pywin32>=312; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
