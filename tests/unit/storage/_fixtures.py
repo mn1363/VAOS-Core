@@ -7,6 +7,7 @@ every test builds entities the same way, with the same field values, for easy cr
 from datetime import UTC, datetime
 from uuid import UUID
 
+from src.domain.architecture_decisions import ArchitectureDecision
 from src.domain.entities import (
     AnalysisArtifact,
     AnalysisRun,
@@ -97,7 +98,6 @@ def make_finding(**overrides: object) -> Finding:
     return Finding(**fields)  # type: ignore[arg-type]
 
 
-
 def make_analysis_artifact(**overrides: object) -> AnalysisArtifact:
     """Build a fully-populated AnalysisArtifact for storage adapter tests."""
     fields: dict[str, object] = {
@@ -114,3 +114,19 @@ def make_analysis_artifact(**overrides: object) -> AnalysisArtifact:
     }
     fields.update(overrides)
     return AnalysisArtifact(**fields)  # type: ignore[arg-type]
+
+
+def make_architecture_decision(**overrides: object) -> ArchitectureDecision:
+    """Build a proposed architecture decision for storage adapter tests."""
+    fields: dict[str, object] = {
+        "id": UUID("66666666-6666-6666-6666-666666666666"),
+        "created_at": CREATED_AT,
+        "updated_at": UPDATED_AT,
+        "repository_id": REPOSITORY_ID,
+        "title": "Separate domain and storage concerns",
+        "context": "The current module has mixed responsibilities.",
+        "decision": "Create an explicit domain port.",
+        "proposed_by": "architect@example.test",
+    }
+    fields.update(overrides)
+    return ArchitectureDecision(**fields)  # type: ignore[arg-type]

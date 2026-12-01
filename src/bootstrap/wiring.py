@@ -85,6 +85,7 @@ from src.storage.postgres.driver import close_connection as _postgres_close_conn
 from src.storage.postgres.driver import connect as _postgres_connect
 from src.storage.postgres.driver import initialize_schema as _postgres_initialize_schema
 from src.storage.postgres.memory import PostgresMemoryStore
+from src.storage.postgres.outbox import PostgresArchitectureDecisionOutboxStore
 from src.storage.qdrant.driver import QdrantVectorStore
 from src.storage.sqlite.driver import (
     SqliteAnalysisArtifactStore,
@@ -97,6 +98,7 @@ from src.storage.sqlite.driver import close_connection as _sqlite_close_connecti
 from src.storage.sqlite.driver import initialize_schema as _sqlite_initialize_schema
 from src.storage.sqlite.driver import open_connection as _sqlite_open_connection
 from src.storage.sqlite.memory import SqliteMemoryStore
+from src.storage.sqlite.outbox import SqliteArchitectureDecisionOutboxStore
 from src.vector.base import VectorStore
 
 from .errors import BootstrapError
@@ -216,6 +218,9 @@ class StorageBundle:
     analysis_artifact_store: AnalysisArtifactStore
     memory_store: MemoryStore
     resource: SupportsAsyncClose | None
+    architecture_decision_outbox_store: (
+        SqliteArchitectureDecisionOutboxStore | PostgresArchitectureDecisionOutboxStore | None
+    ) = None
 
 
 def build_repository_client(config: AppConfig) -> GitRepositoryClient:
@@ -338,6 +343,9 @@ async def build_storage(config: AppConfig) -> StorageBundle:
             resource=_CallbackCloser(
                 functools.partial(_sqlite_close_connection, sqlite_connection)
             ),
+            architecture_decision_outbox_store=SqliteArchitectureDecisionOutboxStore(
+                sqlite_connection
+            ),
         )
 
     if backend == "postgres":
@@ -358,6 +366,9 @@ async def build_storage(config: AppConfig) -> StorageBundle:
             memory_store=PostgresMemoryStore(postgres_connection),
             resource=_CallbackCloser(
                 functools.partial(_postgres_close_connection, postgres_connection)
+            ),
+            architecture_decision_outbox_store=PostgresArchitectureDecisionOutboxStore(
+                postgres_connection
             ),
         )
 

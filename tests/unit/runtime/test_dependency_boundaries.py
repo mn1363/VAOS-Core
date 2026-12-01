@@ -91,13 +91,20 @@ def test_runtime_module_imports_only_allowed_layers(path: Path) -> None:
             assert is_allowed, f"{path} imports '{module_name}', not an allowed dependency"
 
 
-def test_no_layer_imports_runtime_yet() -> None:
-    """No layer anywhere in `src/` may import `src.runtime` -- this phase does not wire itself
-    into `bootstrap`, `cli`, or `api`, so no exemption is authorized here."""
+def test_only_composition_roots_import_runtime() -> None:
+    """Runtime may be imported only by the API lifecycle and decision composition roots."""
+    allowed_consumers = {
+        _SRC_ROOT / "api" / "main.py",
+        _SRC_ROOT / "bootstrap" / "architecture_decisions.py",
+    }
     for path in sorted(_SRC_ROOT.rglob("*.py")):
         if _RUNTIME_ROOT in path.parents or path.parent == _RUNTIME_ROOT:
             continue
-        for module_name in _imported_module_names(path):
-            assert not (
-                module_name == "src.runtime" or module_name.startswith("src.runtime.")
-            ), f"{path} imports 'src.runtime' -- no exemption is authorized for Phase 19"
+        imports_runtime = any(
+            module_name == "src.runtime" or module_name.startswith("src.runtime.")
+            for module_name in _imported_module_names(path)
+        )
+        if imports_runtime:
+            assert path in allowed_consumers, (
+                f"{path} imports 'src.runtime' outside the approved composition roots"
+            )

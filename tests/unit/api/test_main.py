@@ -11,7 +11,9 @@ registered on that path.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
+import pytest
 import src.api.main as api_main
 from fastapi.testclient import TestClient
 
@@ -75,3 +77,94 @@ def test_module_level_app_is_a_configured_fastapi_app() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"status": "healthy"}
+
+
+class _LifecycleProbe:
+    def __init__(self, events: list[str], name: str) -> None:
+        self._events = events
+        self._name = name
+
+    async def start(self) -> None:
+        self._events.append(f"start:{self._name}")
+
+    async def stop(self) -> None:
+        self._events.append(f"stop:{self._name}")
+
+
+class _ResourceProbe:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+
+    async def aclose(self) -> None:
+        self._events.append("close:resource")
+
+
+def test_app_lifespan_starts_runtime_and_stops_before_closing_resource() -> None:
+    from src.runtime.runtime import Runtime
+
+    events: list[str] = []
+
+    async def factory() -> tuple[Runtime, _ResourceProbe]:
+        return Runtime([_LifecycleProbe(events, "worker")]), _ResourceProbe(events)
+
+    with TestClient(api_main.create_app(runtime_factory=factory)) as client:
+        response = client.get("/health")
+        assert response.status_code == 200
+        assert events == ["start:worker"]
+
+    assert events == ["start:worker", "stop:worker", "close:resource"]
+
+
+def test_app_lifespan_closes_resource_when_runtime_start_fails() -> None:
+    from src.runtime.runtime import Runtime
+
+    events: list[str] = []
+
+    class _FailingLifecycle(_LifecycleProbe):
+        async def start(self) -> None:
+            events.append("start:failed")
+            raise RuntimeError("startup failed")
+
+    async def factory() -> tuple[Runtime, _ResourceProbe]:
+        return Runtime([_FailingLifecycle(events, "worker")]), _ResourceProbe(events)
+
+    from src.runtime.errors import RuntimeLifecycleError
+
+    with (
+        pytest.raises(RuntimeLifecycleError, match="startup failed") as exc_info,
+        TestClient(api_main.create_app(runtime_factory=factory)),
+    ):
+        pass
+
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert events == ["start:failed", "close:resource"]
+
+
+def test_default_app_lifespan_runs_sqlite_outbox_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import src.bootstrap.architecture_decisions as decision_bootstrap
+    from src.core.config import AppConfig
+
+    database_path = tmp_path / "api-runtime.db"
+    monkeypatch.setattr(
+        decision_bootstrap,
+        "load_config",
+        lambda: AppConfig(
+            raw={"storage": {"backend": "sqlite", "sqlite": {"path": str(database_path)}}}
+        ),
+    )
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.get("/health")
+        assert response.status_code == 200
+        assert database_path.exists()
+
+    # The lifespan closed the SQLite connection after it stopped the worker.
+    import sqlite3
+
+    with sqlite3.connect(database_path) as connection:
+        statuses = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='architecture_decision_outbox'"
+        ).fetchall()
+    assert statuses == [("architecture_decision_outbox",)]

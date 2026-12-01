@@ -18,19 +18,24 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import importlib
 import json
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from src.core.logging import get_logger
 from src.core.utils import ensure_directory
+from src.domain.architecture_decisions import ArchitectureDecision
 from src.domain.entities import AnalysisArtifact, AnalysisRun, Finding, SourceFile, SourceRepository
 from src.domain.interfaces import (
     AnalysisArtifactStore,
     AnalysisRunRepository,
+    ArchitectureDecisionStore,
     FindingRepository,
     SourceFileRepository,
     SourceRepositoryStore,
@@ -44,6 +49,8 @@ from ..base import (
     analysis_artifact_to_dict,
     analysis_run_from_dict,
     analysis_run_to_dict,
+    architecture_decision_from_dict,
+    architecture_decision_to_dict,
     finding_from_dict,
     finding_to_dict,
     source_file_from_dict,
@@ -77,6 +84,78 @@ class _JsonCollectionStore:
         self._kind = kind
         self._lock = asyncio.Lock()
         ensure_directory(path.parent)
+
+    @contextmanager
+    def _process_lock(self) -> Iterator[None]:
+        """Serialize compare-and-swap mutations across store instances and processes."""
+        lock_path = self._path.with_suffix(self._path.suffix + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as lock_file:
+            lock_file.seek(0, os.SEEK_END)
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            if os.name == "nt":
+                msvcrt = cast(Any, importlib.import_module("msvcrt"))
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl = cast(Any, importlib.import_module("fcntl"))
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    async def compare_and_swap(
+        self, entity_id: str, *, expected_version: int, record: dict[str, Any]
+    ) -> bool:
+        """Replace a record only when its persisted version matches."""
+
+        def _replace() -> bool:
+            with self._process_lock():
+                data = self._read_sync()
+                current = data.get(entity_id)
+                if current is None or current.get("version") != expected_version:
+                    return False
+                data[entity_id] = record
+                self._write_sync(data)
+                return True
+
+        async with self._lock:
+            return await asyncio.to_thread(_replace)
+
+    async def compare_and_swap_pair(
+        self,
+        entity_id: str,
+        *,
+        expected_version: int,
+        record: dict[str, Any],
+        new_entity_id: str,
+        new_record: dict[str, Any],
+    ) -> bool:
+        """Atomically update one record and insert another in one file replacement."""
+
+        def _replace() -> bool:
+            with self._process_lock():
+                data = self._read_sync()
+                current = data.get(entity_id)
+                if current is None or current.get("version") != expected_version:
+                    return False
+                if new_entity_id in data:
+                    return False
+                data[entity_id] = record
+                data[new_entity_id] = new_record
+                self._write_sync(data)
+                return True
+
+        async with self._lock:
+            return await asyncio.to_thread(_replace)
 
     async def get(self, entity_id: str) -> dict[str, Any] | None:
         """Retrieve one serialized entity by string id.
@@ -578,6 +657,58 @@ class FilesystemAnalysisArtifactStore(AnalysisArtifactStore):
         return [
             analysis_artifact_from_dict(r)
             for r in await self._collection.list_all()
-            if r["analysis_run_id"] == str(analysis_run_id)
-            and r["artifact_type"] == artifact_type
+            if r["analysis_run_id"] == str(analysis_run_id) and r["artifact_type"] == artifact_type
         ]
+
+
+class FilesystemArchitectureDecisionStore(ArchitectureDecisionStore):
+    """Persist architecture decisions in an atomic, process-locked JSON collection."""
+
+    def __init__(self, root: Path) -> None:
+        self._collection = _JsonCollectionStore(
+            root / "architecture_decisions.json", kind="ArchitectureDecision"
+        )
+
+    async def get(self, decision_id: UUID) -> ArchitectureDecision | None:
+        record = await self._collection.get(str(decision_id))
+        return architecture_decision_from_dict(record) if record is not None else None
+
+    async def add(self, decision: ArchitectureDecision) -> None:
+        await self._collection.add(str(decision.id), architecture_decision_to_dict(decision))
+
+    async def list_by_repository(self, repository_id: UUID) -> list[ArchitectureDecision]:
+        records = await self._collection.list_all()
+        return [
+            architecture_decision_from_dict(record)
+            for record in records
+            if record["repository_id"] == str(repository_id)
+        ]
+
+    async def compare_and_swap(
+        self, decision: ArchitectureDecision, *, expected_version: int
+    ) -> bool:
+        return await self._collection.compare_and_swap(
+            str(decision.id),
+            expected_version=expected_version,
+            record=architecture_decision_to_dict(decision),
+        )
+
+    async def replace_accepted(
+        self,
+        previous_id: UUID,
+        *,
+        expected_version: int,
+        previous: ArchitectureDecision,
+        replacement: ArchitectureDecision,
+    ) -> bool:
+        if previous.id != previous_id or previous.version != expected_version + 1:
+            return False
+        if replacement.version != 2 or replacement.id == previous_id:
+            return False
+        return await self._collection.compare_and_swap_pair(
+            str(previous_id),
+            expected_version=expected_version,
+            record=architecture_decision_to_dict(previous),
+            new_entity_id=str(replacement.id),
+            new_record=architecture_decision_to_dict(replacement),
+        )

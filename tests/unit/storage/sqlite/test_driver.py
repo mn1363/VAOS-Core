@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from src.application.architecture_decision_outbox import ArchitectureDecisionOutboxEvent
 from src.storage.base import (
     EntityNotFoundError,
     StorageConnectionError,
@@ -20,6 +21,7 @@ from src.storage.base import (
 from src.storage.sqlite.driver import (
     SqliteAnalysisArtifactStore,
     SqliteAnalysisRunRepository,
+    SqliteArchitectureDecisionStore,
     SqliteConnection,
     SqliteFindingRepository,
     SqliteSourceFileRepository,
@@ -32,6 +34,7 @@ from src.storage.sqlite.driver import (
 from tests.unit.storage._fixtures import (
     make_analysis_artifact,
     make_analysis_run,
+    make_architecture_decision,
     make_finding,
     make_source_file,
     make_source_repository,
@@ -350,24 +353,31 @@ async def test_query_against_a_closed_connection_raises_storage_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_analysis_artifact_store_round_trip_and_scoped_queries(conn: SqliteConnection) -> None:
+async def test_analysis_artifact_store_round_trip_and_scoped_queries(
+    conn: SqliteConnection,
+) -> None:
     store = SqliteAnalysisArtifactStore(conn)
     artifact = make_analysis_artifact()
     other_run = make_analysis_artifact(
         id=uuid4(), analysis_run_id=uuid4(), artifact_type="summary", source_file_id=None
     )
-    other_repo = make_analysis_artifact(
-        id=uuid4(), repository_id=uuid4(), analysis_run_id=uuid4()
-    )
+    other_repo = make_analysis_artifact(id=uuid4(), repository_id=uuid4(), analysis_run_id=uuid4())
     await store.add(artifact)
     await store.add(other_run)
     await store.add(other_repo)
 
     fetched = await store.get(artifact.id)
     assert fetched == artifact
-    assert [item.id for item in await store.list_by_analysis_run(artifact.analysis_run_id)] == [artifact.id]
-    assert {item.id for item in await store.list_by_repository(artifact.repository_id)} == {artifact.id, other_run.id}
-    assert [item.id for item in await store.list_by_type(artifact.analysis_run_id, "structural_graph")] == [artifact.id]
+    assert [item.id for item in await store.list_by_analysis_run(artifact.analysis_run_id)] == [
+        artifact.id
+    ]
+    assert {item.id for item in await store.list_by_repository(artifact.repository_id)} == {
+        artifact.id,
+        other_run.id,
+    }
+    assert [
+        item.id for item in await store.list_by_type(artifact.analysis_run_id, "structural_graph")
+    ] == [artifact.id]
     assert (await store.get(other_run.id)).source_file_id is None  # type: ignore[union-attr]
 
     artifact.payload["count"] = 9
@@ -375,3 +385,130 @@ async def test_analysis_artifact_store_round_trip_and_scoped_queries(conn: Sqlit
     assert (await store.get(artifact.id)).payload["count"] == 9  # type: ignore[union-attr]
     await store.delete(artifact.id)
     assert await store.get(artifact.id) is None
+
+
+@pytest.mark.asyncio
+async def test_architecture_decision_store_round_trip_and_compare_and_swap(
+    conn: SqliteConnection,
+) -> None:
+    store = SqliteArchitectureDecisionStore(conn)
+    decision = make_architecture_decision()
+    await store.add(decision)
+
+    stale = await store.get(decision.id)
+    current = await store.get(decision.id)
+    assert current == decision
+    assert [item.id for item in await store.list_by_repository(decision.repository_id)] == [
+        decision.id
+    ]
+
+    assert current is not None
+    current.accept(actor="reviewer", rationale="Approved", reference="ADR-2")
+    assert await store.compare_and_swap(current, expected_version=1)
+    saved = await store.get(decision.id)
+    assert saved is not None and saved.status.value == "accepted"
+
+    assert stale is not None
+    assert not await store.compare_and_swap(stale, expected_version=1)
+
+
+@pytest.mark.asyncio
+async def test_architecture_decision_atomic_replacement(conn: SqliteConnection) -> None:
+    store = SqliteArchitectureDecisionStore(conn)
+    old = make_architecture_decision()
+    await store.add(old)
+    old = await store.get(old.id)
+    assert old is not None
+    old.accept(actor="reviewer", rationale="Approved", reference="ADR-10")
+    assert await store.compare_and_swap(old, expected_version=1)
+    previous = await store.get(old.id)
+    assert previous is not None
+    replacement = make_architecture_decision()
+    replacement.id = uuid4()
+    replacement.repository_id = old.repository_id
+    replacement.supersedes_id = old.id
+    replacement.accept(actor="reviewer", rationale="Improved", reference="ADR-11")
+    previous.supersede(
+        replacement_id=replacement.id,
+        actor="reviewer",
+        reason="New constraints",
+        reference="ADR-11",
+    )
+    assert await store.replace_accepted(
+        old.id, expected_version=2, previous=previous, replacement=replacement
+    )
+    assert (await store.get(old.id)).status.value == "superseded"  # type: ignore[union-attr]
+    assert (await store.get(replacement.id)).status.value == "accepted"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_architecture_decision_replacement_conflict_rolls_back(
+    conn: SqliteConnection,
+) -> None:
+    store = SqliteArchitectureDecisionStore(conn)
+    old = make_architecture_decision()
+    await store.add(old)
+    old = await store.get(old.id)
+    assert old is not None
+    old.accept(actor="reviewer", rationale="Approved", reference="ADR-12")
+    assert await store.compare_and_swap(old, expected_version=1)
+    duplicate = make_architecture_decision()
+    duplicate.id = uuid4()
+    duplicate.repository_id = old.repository_id
+    await store.add(duplicate)
+    previous = await store.get(old.id)
+    candidate = await store.get(duplicate.id)
+    assert previous is not None and candidate is not None
+    previous.supersede(
+        replacement_id=duplicate.id, actor="reviewer", reason="Replaced", reference="ADR-13"
+    )
+    candidate.accept(actor="reviewer", rationale="New", reference="ADR-13")
+    assert not await store.replace_accepted(
+        old.id, expected_version=2, previous=previous, replacement=candidate
+    )
+    assert (await store.get(old.id)).status.value == "accepted"  # type: ignore[union-attr]
+    assert (await store.get(duplicate.id)).status.value == "proposed"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_decision_transition_and_outbox_event_commit_together(conn: SqliteConnection) -> None:
+    store = SqliteArchitectureDecisionStore(conn)
+    decision = make_architecture_decision()
+    await store.add(decision)
+    decision.accept(actor="reviewer", rationale="approved", reference="ADR-1")
+    event = ArchitectureDecisionOutboxEvent.accepted(
+        decision, expected_package_path=("src", "domain")
+    )
+
+    assert await store.compare_and_swap_with_outbox(decision, expected_version=1, event=event)
+    saved = await store.get(decision.id)
+    row = conn.connection.execute(
+        "SELECT event_type, aggregate_id FROM architecture_decision_outbox WHERE id=?",
+        (str(event.id),),
+    ).fetchone()
+    assert saved is not None and saved.version == 2
+    assert row["event_type"] == "accepted"
+    assert row["aggregate_id"] == str(decision.id)
+
+
+@pytest.mark.asyncio
+async def test_outbox_insert_failure_rolls_back_decision_transition(conn: SqliteConnection) -> None:
+    store = SqliteArchitectureDecisionStore(conn)
+    decision = make_architecture_decision()
+    await store.add(decision)
+    decision.accept(actor="reviewer", rationale="approved", reference="ADR-1")
+    event = ArchitectureDecisionOutboxEvent.accepted(decision, expected_package_path=("src",))
+    conn.connection.execute(
+        "CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON architecture_decision_outbox "
+        "BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END"
+    )
+
+    with pytest.raises(StorageConnectionError):
+        await store.compare_and_swap_with_outbox(decision, expected_version=1, event=event)
+
+    saved = await store.get(decision.id)
+    assert saved is not None and saved.version == 1 and saved.status.value == "proposed"
+    assert (
+        conn.connection.execute("SELECT COUNT(*) FROM architecture_decision_outbox").fetchone()[0]
+        == 0
+    )

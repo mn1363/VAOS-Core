@@ -8,6 +8,7 @@ concrete adapters implementing these Ports.
 from abc import ABC, abstractmethod
 from uuid import UUID
 
+from .architecture_decisions import ArchitectureDecision
 from .entities import AnalysisArtifact, AnalysisRun, Finding, SourceFile, SourceRepository
 
 
@@ -156,4 +157,46 @@ class AnalysisArtifactStore(Repository[AnalysisArtifact], ABC):
         self, analysis_run_id: UUID, artifact_type: str
     ) -> list[AnalysisArtifact]:
         """Retrieve artifacts of one type within one analysis run."""
+        ...
+
+
+class ArchitectureDecisionStore(ABC):
+    """Persistence Port for auditable architecture-decision aggregates.
+
+    Implementations must compare ``expected_version`` atomically and return
+    False when the record is missing or has a different version.
+    """
+
+    @abstractmethod
+    async def get(self, decision_id: UUID) -> ArchitectureDecision | None:
+        """Retrieve one decision by its stable identifier."""
+        ...
+
+    @abstractmethod
+    async def add(self, decision: ArchitectureDecision) -> None:
+        """Insert a new proposed decision."""
+        ...
+
+    @abstractmethod
+    async def list_by_repository(self, repository_id: UUID) -> list[ArchitectureDecision]:
+        """List decisions for a repository, including terminal decisions."""
+        ...
+
+    @abstractmethod
+    async def compare_and_swap(
+        self, decision: ArchitectureDecision, *, expected_version: int
+    ) -> bool:
+        """Atomically persist a lifecycle transition if the version matches."""
+        ...
+
+    @abstractmethod
+    async def replace_accepted(
+        self,
+        previous_id: UUID,
+        *,
+        expected_version: int,
+        previous: ArchitectureDecision,
+        replacement: ArchitectureDecision,
+    ) -> bool:
+        """Atomically supersede one accepted decision and insert its accepted replacement."""
         ...

@@ -14,6 +14,13 @@ from typing import Any
 from uuid import UUID
 
 from src.core.exceptions import NotFoundError, VAOSError
+from src.domain.architecture_decision_serialization import (
+    architecture_decision_from_dict as _architecture_decision_from_dict,
+)
+from src.domain.architecture_decision_serialization import (
+    architecture_decision_to_dict as _architecture_decision_to_dict,
+)
+from src.domain.architecture_decisions import ArchitectureDecision
 from src.domain.entities import (
     AnalysisArtifact,
     AnalysisRun,
@@ -70,7 +77,9 @@ class EntityNotFoundError(NotFoundError):
     """
 
 
-def _entity_base_to_dict(entity_id: UUID, created_at: datetime, updated_at: datetime) -> dict[str, Any]:
+def _entity_base_to_dict(
+    entity_id: UUID, created_at: datetime, updated_at: datetime
+) -> dict[str, Any]:
     """Serialize the `Entity`-common fields (`id`, `created_at`, `updated_at`) shared by every
     domain entity.
 
@@ -328,3 +337,13 @@ def analysis_artifact_from_dict(data: dict[str, Any]) -> AnalysisArtifact:
         source_file_id=UUID(source_file_id) if source_file_id is not None else None,
         payload=dict(data["payload"]),
     )
+
+
+def architecture_decision_to_dict(entity: ArchitectureDecision) -> dict[str, Any]:
+    """Compatibility export for the domain decision serializer."""
+    return _architecture_decision_to_dict(entity)
+
+
+def architecture_decision_from_dict(data: dict[str, Any]) -> ArchitectureDecision:
+    """Compatibility export for the domain decision deserializer."""
+    return _architecture_decision_from_dict(data)

@@ -36,16 +36,18 @@ from __future__ import annotations
 
 import builtins
 import json
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from uuid import UUID
 
 import asyncpg  # type: ignore[import-untyped]  # no py.typed marker; see module docstring
 
 from src.core.logging import get_logger
+from src.domain.architecture_decisions import ArchitectureDecision
 from src.domain.entities import AnalysisArtifact, AnalysisRun, Finding, SourceFile, SourceRepository
 from src.domain.interfaces import (
     AnalysisArtifactStore,
     AnalysisRunRepository,
+    ArchitectureDecisionStore,
     FindingRepository,
     SourceFileRepository,
     SourceRepositoryStore,
@@ -59,6 +61,8 @@ from ..base import (
     analysis_artifact_to_dict,
     analysis_run_from_dict,
     analysis_run_to_dict,
+    architecture_decision_from_dict,
+    architecture_decision_to_dict,
     finding_from_dict,
     finding_to_dict,
     source_file_from_dict,
@@ -159,12 +163,34 @@ CREATE INDEX IF NOT EXISTS ix_analysis_artifacts_repository_id
 CREATE INDEX IF NOT EXISTS ix_analysis_artifacts_run_type
     ON analysis_artifacts (analysis_run_id, artifact_type);
 
+CREATE TABLE IF NOT EXISTS architecture_decisions (
+    id TEXT PRIMARY KEY, repository_id TEXT NOT NULL, status TEXT NOT NULL,
+    version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_architecture_decisions_repository_id ON architecture_decisions (repository_id);
+
 CREATE TABLE IF NOT EXISTS memory_records (
     id TEXT PRIMARY KEY, memory_type TEXT NOT NULL, content TEXT NOT NULL,
     metadata TEXT NOT NULL, entity_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_memory_records_type ON memory_records (memory_type);
 CREATE INDEX IF NOT EXISTS ix_memory_records_entity_id ON memory_records (entity_id);
+
+CREATE TABLE IF NOT EXISTS architecture_decision_outbox (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at TEXT NOT NULL,
+    locked_until TEXT,
+    processed_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_architecture_decision_outbox_due
+    ON architecture_decision_outbox (status, available_at, locked_until);
 """
 
 _SOURCE_REPOSITORY_COLUMNS = (
@@ -213,6 +239,17 @@ _FINDING_COLUMNS = (
     "updated_at",
 )
 
+_ARCHITECTURE_DECISION_COLUMNS = (
+    "id",
+    "repository_id",
+    "status",
+    "version",
+    "payload",
+    "created_at",
+    "updated_at",
+)
+
+
 _ANALYSIS_ARTIFACT_COLUMNS = (
     "id",
     "analysis_run_id",
@@ -225,7 +262,6 @@ _ANALYSIS_ARTIFACT_COLUMNS = (
     "created_at",
     "updated_at",
 )
-
 
 
 class _AsyncpgConnectionLike(Protocol):
@@ -245,9 +281,7 @@ class _AsyncpgConnectionLike(Protocol):
         """Execute a query and return every matching row as a list of `asyncpg.Record`."""
         ...
 
-    async def fetchrow(
-        self, query: str, *args: Any, timeout: float | None = None
-    ) -> Any | None:
+    async def fetchrow(self, query: str, *args: Any, timeout: float | None = None) -> Any | None:
         """Execute a query and return its first matching row, or None."""
         ...
 
@@ -299,9 +333,7 @@ async def create_pool(dsn: str, **kwargs: Any) -> asyncpg.Pool:
             f"could not create a PostgreSQL pool: {exc}", details={"dsn": dsn}
         ) from exc
     if pool is None:
-        raise StorageConnectionError(
-            "asyncpg.create_pool returned no pool", details={"dsn": dsn}
-        )
+        raise StorageConnectionError("asyncpg.create_pool returned no pool", details={"dsn": dsn})
     return pool
 
 
@@ -336,9 +368,7 @@ async def initialize_schema(conn: _AsyncpgConnectionLike) -> None:
     """
     try:
         await conn.execute(_SCHEMA)
-        await conn.execute(
-            "ALTER TABLE analysis_runs ADD COLUMN IF NOT EXISTS retry_of_id TEXT"
-        )
+        await conn.execute("ALTER TABLE analysis_runs ADD COLUMN IF NOT EXISTS retry_of_id TEXT")
         await conn.execute(
             "ALTER TABLE analysis_runs ADD COLUMN IF NOT EXISTS "
             "attempt_number INTEGER NOT NULL DEFAULT 1"
@@ -601,9 +631,7 @@ class PostgresSourceRepositoryStore(SourceRepositoryStore):
             StorageIntegrityError: If a repository with the same `id` or `source_uri` already
                 exists.
         """
-        await self._table.add(
-            str(entity.id), _encode_metadata(source_repository_to_dict(entity))
-        )
+        await self._table.add(str(entity.id), _encode_metadata(source_repository_to_dict(entity)))
 
     async def update(self, entity: SourceRepository) -> None:
         """Persist changes to an existing repository.
@@ -820,3 +848,233 @@ class PostgresAnalysisArtifactStore(AnalysisArtifactStore):
             for r in rows
             if r["artifact_type"] == artifact_type
         ]
+
+
+class PostgresArchitectureDecisionStore(ArchitectureDecisionStore):
+    """Persist architecture decisions with PostgreSQL compare-and-swap transitions."""
+
+    def __init__(self, conn: _AsyncpgConnectionLike) -> None:
+        self._conn = conn
+        self._table = _PostgresTable(
+            conn,
+            table="architecture_decisions",
+            columns=_ARCHITECTURE_DECISION_COLUMNS,
+            kind="ArchitectureDecision",
+        )
+
+    @staticmethod
+    def _record(entity: ArchitectureDecision) -> dict[str, Any]:
+        return {
+            "id": str(entity.id),
+            "repository_id": str(entity.repository_id),
+            "status": str(entity.status),
+            "version": entity.version,
+            "payload": architecture_decision_to_dict(entity),
+            "created_at": entity.created_at.isoformat(),
+            "updated_at": entity.updated_at.isoformat(),
+        }
+
+    async def get(self, decision_id: UUID) -> ArchitectureDecision | None:
+        row = await self._table.get(str(decision_id))
+        return architecture_decision_from_dict(_decode_payload(row)["payload"]) if row else None
+
+    async def add(self, decision: ArchitectureDecision) -> None:
+        await self._table.add(str(decision.id), _encode_payload(self._record(decision)))
+
+    async def list_by_repository(self, repository_id: UUID) -> list[ArchitectureDecision]:
+        rows = await self._table.list_where("repository_id", str(repository_id))
+        return [architecture_decision_from_dict(_decode_payload(row)["payload"]) for row in rows]
+
+    async def compare_and_swap_with_outbox(
+        self, decision: ArchitectureDecision, *, expected_version: int, event: Any
+    ) -> bool:
+        """Commit a decision transition and its outbox event in one transaction."""
+        if decision.version != expected_version + 1:
+            return False
+        record = _encode_payload(self._record(decision))
+
+        async def transition(connection: Any) -> bool:
+            status = await connection.execute(
+                "UPDATE architecture_decisions SET repository_id=$1,status=$2,version=$3,payload=$4,created_at=$5,updated_at=$6 WHERE id=$7 AND version=$8",
+                record["repository_id"],
+                record["status"],
+                record["version"],
+                record["payload"],
+                record["created_at"],
+                record["updated_at"],
+                str(decision.id),
+                expected_version,
+            )
+            if _affected_rows(status) != 1:
+                return False
+            await connection.execute(
+                "INSERT INTO architecture_decision_outbox (id,event_type,aggregate_id,payload,status,attempts,available_at,created_at) VALUES ($1,$2,$3,$4,'pending',0,$5,$6)",
+                str(event.id),
+                event.event_type,
+                str(event.aggregate_id),
+                json.dumps(event.payload, allow_nan=False),
+                decision.updated_at.isoformat(),
+                decision.updated_at.isoformat(),
+            )
+            return True
+
+        try:
+            acquire = getattr(self._conn, "acquire", None)
+            if acquire is not None:
+                async with acquire() as connection, connection.transaction():
+                    return await transition(connection)
+            async with cast(Any, self._conn).transaction():
+                return await transition(self._conn)
+        except asyncpg.PostgresError as exc:
+            raise StorageConnectionError(f"decision/outbox transaction failed: {exc}") from exc
+
+    async def compare_and_swap(
+        self, decision: ArchitectureDecision, *, expected_version: int
+    ) -> bool:
+        if decision.version != expected_version + 1:
+            return False
+        record = _encode_payload(self._record(decision))
+        try:
+            status = await self._conn.execute(
+                "UPDATE architecture_decisions SET repository_id = $1, status = $2, version = $3, "
+                "payload = $4, created_at = $5, updated_at = $6 WHERE id = $7 AND version = $8",
+                record["repository_id"],
+                record["status"],
+                record["version"],
+                record["payload"],
+                record["created_at"],
+                record["updated_at"],
+                str(decision.id),
+                expected_version,
+            )
+        except asyncpg.PostgresError as exc:
+            raise StorageConnectionError(
+                f"could not transition architecture decision: {exc}"
+            ) from exc
+        return _affected_rows(status) == 1
+
+    async def replace_accepted_with_outbox(
+        self,
+        previous_id: UUID,
+        *,
+        expected_version: int,
+        previous: ArchitectureDecision,
+        replacement: ArchitectureDecision,
+        event: Any,
+    ) -> bool:
+        """Commit supersession, replacement, and one outbox event atomically."""
+        if (
+            previous.id != previous_id
+            or previous.version != expected_version + 1
+            or replacement.version != 2
+            or replacement.id == previous_id
+        ):
+            return False
+        old = _encode_payload(self._record(previous))
+        new = _encode_payload(self._record(replacement))
+
+        async def replace(connection: Any) -> bool:
+            status = await connection.execute(
+                "UPDATE architecture_decisions SET repository_id=$1,status=$2,version=$3,payload=$4,created_at=$5,updated_at=$6 WHERE id=$7 AND version=$8",
+                old["repository_id"],
+                old["status"],
+                old["version"],
+                old["payload"],
+                old["created_at"],
+                old["updated_at"],
+                str(previous_id),
+                expected_version,
+            )
+            if _affected_rows(status) != 1:
+                return False
+            await connection.execute(
+                "INSERT INTO architecture_decisions (id,repository_id,status,version,payload,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                str(replacement.id),
+                new["repository_id"],
+                new["status"],
+                new["version"],
+                new["payload"],
+                new["created_at"],
+                new["updated_at"],
+            )
+            await connection.execute(
+                "INSERT INTO architecture_decision_outbox (id,event_type,aggregate_id,payload,status,attempts,available_at,created_at) VALUES ($1,$2,$3,$4,'pending',0,$5,$6)",
+                str(event.id),
+                event.event_type,
+                str(event.aggregate_id),
+                json.dumps(event.payload, allow_nan=False),
+                replacement.updated_at.isoformat(),
+                replacement.updated_at.isoformat(),
+            )
+            return True
+
+        try:
+            acquire = getattr(self._conn, "acquire", None)
+            if acquire is not None:
+                async with acquire() as connection, connection.transaction():
+                    return await replace(connection)
+            async with cast(Any, self._conn).transaction():
+                return await replace(self._conn)
+        except asyncpg.UniqueViolationError:
+            return False
+        except asyncpg.PostgresError as exc:
+            raise StorageConnectionError(
+                f"decision replacement/outbox transaction failed: {exc}"
+            ) from exc
+
+    async def replace_accepted(
+        self,
+        previous_id: UUID,
+        *,
+        expected_version: int,
+        previous: ArchitectureDecision,
+        replacement: ArchitectureDecision,
+    ) -> bool:
+        if previous.id != previous_id or previous.version != expected_version + 1:
+            return False
+        if replacement.version != 2 or replacement.id == previous_id:
+            return False
+        old_record = _encode_payload(self._record(previous))
+        new_record = _encode_payload(self._record(replacement))
+
+        async def _replace(connection: Any) -> bool:
+            status = await connection.execute(
+                "UPDATE architecture_decisions SET repository_id = $1, status = $2, version = $3, "
+                "payload = $4, created_at = $5, updated_at = $6 WHERE id = $7 AND version = $8",
+                old_record["repository_id"],
+                old_record["status"],
+                old_record["version"],
+                old_record["payload"],
+                old_record["created_at"],
+                old_record["updated_at"],
+                str(previous_id),
+                expected_version,
+            )
+            if _affected_rows(status) != 1:
+                return False
+            await connection.execute(
+                "INSERT INTO architecture_decisions "
+                "(id, repository_id, status, version, payload, created_at, updated_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                str(replacement.id),
+                new_record["repository_id"],
+                new_record["status"],
+                new_record["version"],
+                new_record["payload"],
+                new_record["created_at"],
+                new_record["updated_at"],
+            )
+            return True
+
+        try:
+            acquire = getattr(self._conn, "acquire", None)
+            if acquire is not None:
+                async with acquire() as connection, connection.transaction():
+                    return await _replace(connection)
+            transaction = cast(Any, self._conn).transaction
+            async with transaction():
+                return await _replace(self._conn)
+        except asyncpg.UniqueViolationError:
+            return False
+        except asyncpg.PostgresError as exc:
+            raise StorageConnectionError(f"could not replace architecture decision: {exc}") from exc

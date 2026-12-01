@@ -6,3 +6,10 @@ app_name: vaos
 app_version: "0.1.0"
 environment: development
 debug: false
+
+# Durable storage for local development. SQLite shares its connection with
+# the architecture-decision transactional outbox worker.
+storage:
+  backend: sqlite
+  sqlite:
+    path: data/vaos.db

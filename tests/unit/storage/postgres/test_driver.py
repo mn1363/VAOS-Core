@@ -17,6 +17,8 @@ file. `importorskip` turns it into a clean per-file skip instead, matching
 """
 
 import re
+from contextlib import asynccontextmanager
+from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
@@ -33,6 +35,7 @@ from src.storage.postgres.driver import (
     _SOURCE_REPOSITORY_COLUMNS,
     PostgresAnalysisArtifactStore,
     PostgresAnalysisRunRepository,
+    PostgresArchitectureDecisionStore,
     PostgresFindingRepository,
     PostgresSourceFileRepository,
     PostgresSourceRepositoryStore,
@@ -41,6 +44,7 @@ from src.storage.postgres.driver import (
 from tests.unit.storage._fixtures import (
     make_analysis_artifact,
     make_analysis_run,
+    make_architecture_decision,
     make_finding,
     make_source_file,
     make_source_repository,
@@ -69,6 +73,7 @@ class FakeAsyncpgConnection:
             "analysis_runs": {},
             "findings": {},
             "analysis_artifacts": {},
+            "architecture_decisions": {},
         }
         self._unique_columns: dict[str, tuple[str, ...]] = {"source_repositories": ("source_uri",)}
 
@@ -90,18 +95,35 @@ class FakeAsyncpgConnection:
             return "INSERT 0 1"
         if (match := _UPDATE_RE.search(query)) is not None:
             table = match.group(1)
-            row_id = args[-1]
+            row_id = args[-2] if "AND version" in query else args[-1]
             store = self.tables[table]
             if row_id not in store:
                 return "UPDATE 0"
+            if "AND version" in query and store[row_id].get("version") != args[-1]:
+                return "UPDATE 0"
             set_columns = [c.split("=")[0].strip() for c in match.group(2).split(",")]
-            store[row_id].update(dict(zip(set_columns, args[:-1], strict=True)))
+            store[row_id].update(
+                dict(
+                    zip(
+                        set_columns, args[:-2] if "AND version" in query else args[:-1], strict=True
+                    )
+                )
+            )
             return "UPDATE 1"
         if (match := _DELETE_RE.search(query)) is not None:
             table = match.group(1)
             self.tables[table].pop(args[0], None)
             return "DELETE 1"
         raise AssertionError(f"FakeAsyncpgConnection.execute: unrecognized query {query!r}")
+
+    @asynccontextmanager
+    async def transaction(self):
+        snapshot = deepcopy(self.tables)
+        try:
+            yield
+        except Exception:
+            self.tables = snapshot
+            raise
 
     async def fetch(self, query: str, *args: Any, timeout: float | None = None) -> list[Any]:
         if (match := _SELECT_ALL_RE.search(query)) is not None:
@@ -450,18 +472,23 @@ async def test_analysis_artifact_store_round_trip_and_scoped_queries(
     other_run = make_analysis_artifact(
         id=uuid4(), analysis_run_id=uuid4(), artifact_type="summary", source_file_id=None
     )
-    other_repo = make_analysis_artifact(
-        id=uuid4(), repository_id=uuid4(), analysis_run_id=uuid4()
-    )
+    other_repo = make_analysis_artifact(id=uuid4(), repository_id=uuid4(), analysis_run_id=uuid4())
     await store.add(artifact)
     await store.add(other_run)
     await store.add(other_repo)
 
     fetched = await store.get(artifact.id)
     assert fetched == artifact
-    assert [item.id for item in await store.list_by_analysis_run(artifact.analysis_run_id)] == [artifact.id]
-    assert {item.id for item in await store.list_by_repository(artifact.repository_id)} == {artifact.id, other_run.id}
-    assert [item.id for item in await store.list_by_type(artifact.analysis_run_id, "structural_graph")] == [artifact.id]
+    assert [item.id for item in await store.list_by_analysis_run(artifact.analysis_run_id)] == [
+        artifact.id
+    ]
+    assert {item.id for item in await store.list_by_repository(artifact.repository_id)} == {
+        artifact.id,
+        other_run.id,
+    }
+    assert [
+        item.id for item in await store.list_by_type(artifact.analysis_run_id, "structural_graph")
+    ] == [artifact.id]
     assert (await store.get(other_run.id)).source_file_id is None  # type: ignore[union-attr]
 
     artifact.payload["count"] = 9
@@ -469,3 +496,83 @@ async def test_analysis_artifact_store_round_trip_and_scoped_queries(
     assert (await store.get(artifact.id)).payload["count"] == 9  # type: ignore[union-attr]
     await store.delete(artifact.id)
     assert await store.get(artifact.id) is None
+
+
+@pytest.mark.asyncio
+async def test_architecture_decision_store_round_trip_and_compare_and_swap(
+    conn: FakeAsyncpgConnection,
+) -> None:
+    store = PostgresArchitectureDecisionStore(conn)
+    decision = make_architecture_decision()
+    await store.add(decision)
+    stale = await store.get(decision.id)
+    current = await store.get(decision.id)
+    assert current == decision
+    assert [item.id for item in await store.list_by_repository(decision.repository_id)] == [
+        decision.id
+    ]
+    assert current is not None
+    current.accept(actor="reviewer", rationale="Approved", reference="ADR-2")
+    assert await store.compare_and_swap(current, expected_version=1)
+    saved = await store.get(decision.id)
+    assert saved is not None and saved.status.value == "accepted"
+    assert stale is not None
+    assert not await store.compare_and_swap(stale, expected_version=1)
+
+
+@pytest.mark.asyncio
+async def test_architecture_decision_atomic_replacement(conn: FakeAsyncpgConnection) -> None:
+    store = PostgresArchitectureDecisionStore(conn)
+    old = make_architecture_decision()
+    await store.add(old)
+    old = await store.get(old.id)
+    assert old is not None
+    old.accept(actor="reviewer", rationale="Approved", reference="ADR-10")
+    assert await store.compare_and_swap(old, expected_version=1)
+    previous = await store.get(old.id)
+    assert previous is not None
+    replacement = make_architecture_decision()
+    replacement.id = uuid4()
+    replacement.repository_id = old.repository_id
+    replacement.supersedes_id = old.id
+    replacement.accept(actor="reviewer", rationale="Improved", reference="ADR-11")
+    previous.supersede(
+        replacement_id=replacement.id,
+        actor="reviewer",
+        reason="New constraints",
+        reference="ADR-11",
+    )
+    assert await store.replace_accepted(
+        old.id, expected_version=2, previous=previous, replacement=replacement
+    )
+    assert (await store.get(old.id)).status.value == "superseded"  # type: ignore[union-attr]
+    assert (await store.get(replacement.id)).status.value == "accepted"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_architecture_decision_replacement_conflict_rolls_back(
+    conn: FakeAsyncpgConnection,
+) -> None:
+    store = PostgresArchitectureDecisionStore(conn)
+    old = make_architecture_decision()
+    await store.add(old)
+    old = await store.get(old.id)
+    assert old is not None
+    old.accept(actor="reviewer", rationale="Approved", reference="ADR-12")
+    assert await store.compare_and_swap(old, expected_version=1)
+    duplicate = make_architecture_decision()
+    duplicate.id = uuid4()
+    duplicate.repository_id = old.repository_id
+    await store.add(duplicate)
+    previous = await store.get(old.id)
+    candidate = await store.get(duplicate.id)
+    assert previous is not None and candidate is not None
+    previous.supersede(
+        replacement_id=duplicate.id, actor="reviewer", reason="Replaced", reference="ADR-13"
+    )
+    candidate.accept(actor="reviewer", rationale="New", reference="ADR-13")
+    assert not await store.replace_accepted(
+        old.id, expected_version=2, previous=previous, replacement=candidate
+    )
+    assert (await store.get(old.id)).status.value == "accepted"  # type: ignore[union-attr]
+    assert (await store.get(duplicate.id)).status.value == "proposed"  # type: ignore[union-attr]

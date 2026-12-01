@@ -1,26 +1,8 @@
-"""Dependency-boundary tests for `src.api`.
+"""Dependency-boundary tests for the API composition root.
 
-These tests statically inspect every `src.api` module's import *statements* (via `ast`, without
-executing them -- see `test_imports.py` for execution-based import verification) to verify Phase
-17's dependency rules hold: no forbidden layer is imported, no `src.*` import appears at all
-(Phase 17's confirmed initial scope needs none), and no other layer imports `src.api` back.
-Mirrors `tests/unit/cli/test_dependency_boundaries.py`'s own structure, with one deliberate
-difference explained below.
-
-**`_ALLOWED_PREFIXES` is empty.** Every prior outer layer's own dependency-boundary test grants a
-real, non-empty allowed set, because each one's confirmed scope genuinely needed inner-layer
-access (`cli` needs `bootstrap` to run the default flow a process invocation triggers). Phase 17's
-confirmed initial scope is exactly one operation, `GET /health`, and `src.api.__init__`'s own
-docstring explains why that operation calls nothing in any other layer: reaching the liveness
-handler's body at all *is* the liveness signal, so no `bootstrap`, `application`, `pipeline`,
-`storage`, `vector`, or `memory` call is needed, and none appears. `_FORBIDDEN_PREFIXES` below is
-therefore every one of the sixteen other named VAOS packages plus `src.plugins` -- the same
-not-yet-built name every other phase's own dependency-boundary test already forbids -- rather than
-a smaller forbidden set alongside a large allowed one. A later phase that adds an operation genuinely
-requiring an inner-layer call would widen `_ALLOWED_PREFIXES` then, following the same "widen
-only when a specific, evidenced need appears" precedent every earlier phase's own boundary-test
-correction already used (see e.g. `tests/unit/bootstrap/test_dependency_boundaries.py`'s own
-Phase-16 correction note).
+The API may import bootstrap, core contracts/configuration, and Runtime orchestration.
+It must not import storage or application internals directly, and no inner layer may
+import the API package.
 """
 
 import ast
@@ -32,7 +14,6 @@ _SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 _API_ROOT = _SRC_ROOT / "api"
 
 _FORBIDDEN_PREFIXES = (
-    "src.core",
     "src.domain",
     "src.repository",
     "src.collectors",
@@ -46,14 +27,14 @@ _FORBIDDEN_PREFIXES = (
     "src.memory",
     "src.pipeline",
     "src.application",
-    "src.bootstrap",
     "src.cli",
     "src.plugins",
 )
 
-#: Phase 17's confirmed initial `GET /health` scope needs no `src.*` import at all; see this
-#: module's own docstring.
-_ALLOWED_PREFIXES: tuple[str, ...] = ()
+#: The API composition root may use bootstrap to construct its managed Runtime, core
+#: configuration/resource contracts, and the Runtime orchestrator. It does not import
+#: application, storage, or other inner layers directly.
+_ALLOWED_PREFIXES = ("src.bootstrap", "src.core", "src.runtime")
 
 
 def _source_files(root: Path) -> list[Path]:
@@ -91,8 +72,8 @@ def test_api_module_imports_no_forbidden_layer(path: Path) -> None:
 def test_api_module_imports_only_allowed_layers(path: Path) -> None:
     """Every `src.*` import in `src.api` must resolve to an explicitly allowed layer.
 
-    `_ALLOWED_PREFIXES` is empty for Phase 17's confirmed scope, so this asserts no `src.*`
-    import appears in `src.api` at all -- see this module's own docstring.
+    The API is an outer composition root. It may use bootstrap, core contracts/configuration,
+    and Runtime orchestration, but it may not import application or storage internals directly.
     """
     for module_name in _imported_module_names(path):
         if module_name == "src" or module_name.startswith("src."):

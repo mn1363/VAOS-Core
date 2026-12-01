@@ -7,18 +7,14 @@ resolves to one of Bootstrap's explicitly allowed layers, and no other layer imp
 `src.bootstrap` back. Mirrors `tests/unit/application/test_dependency_boundaries.py`'s own
 structure exactly.
 
-`_ALLOWED_PREFIXES` is every one of the fourteen Phase 1-14 packages -- the same set
-`src.application`'s own dependency-boundary test grants Application, plus `src.application`
-itself, since `bootstrap` is the one layer that calls into it. `_FORBIDDEN_PREFIXES` is the same
-three not-yet-built packages every other phase's own dependency-boundary test already forbids:
-`src.api`, `src.cli`, `src.plugins`. `src.bootstrap` does not forbid itself, and no evidence
-anywhere connects `src.runtime`, `src.infrastructure`, or `src.scorers` to this layer as an
-actual dependency -- see the Phase 15 contract discovery this phase was built from.
+`_ALLOWED_PREFIXES` contains the inner layers used by bootstrap plus `src.runtime`, which
+provides the lifecycle contract and Runtime orchestrator for the ASGI composition root.
+`_FORBIDDEN_PREFIXES` remains `src.api`, `src.cli`, and `src.plugins`: bootstrap does not
+import those outer layers. The API may call bootstrap, but bootstrap must not call the API.
 
-Boundary-test correction (Phase 16): `src/cli` is exempted from `test_no_other_layer_imports_
-bootstrap` below -- `cli` is the one, now-authorized outer layer that legitimately calls
-`bootstrap.bootstrap`, exactly the same kind of correction `test_no_other_layer_imports_pipeline`
-already carries for `src/application` and `src/bootstrap` itself.
+Boundary-test correction (composition root): `src/cli` and `src/api` are exempted from
+`test_no_other_layer_imports_bootstrap` below. Both are outer entry points that legitimately
+construct the application through bootstrap. The reverse dependency remains forbidden.
 """
 
 import ast
@@ -51,6 +47,7 @@ _ALLOWED_PREFIXES = (
     "src.memory",
     "src.pipeline",
     "src.application",
+    "src.runtime",
 )
 
 
@@ -104,11 +101,11 @@ def test_no_other_layer_imports_bootstrap() -> None:
     must remain one-way, exactly as this phase's own instruction requires ("No Phase 1-14
     package may import src.bootstrap"). Scans the whole `src/` tree rather than relying only on
     each already-frozen phase's own dependency-boundary test."""
-    _cli_root = _SRC_ROOT / "cli"
+    _outer_roots = (_SRC_ROOT / "cli", _SRC_ROOT / "api")
     for path in _source_files(_SRC_ROOT):
         if _BOOTSTRAP_ROOT in path.parents or path.parent == _BOOTSTRAP_ROOT:
             continue
-        if _cli_root in path.parents or path.parent == _cli_root:
+        if any(root in path.parents or path.parent == root for root in _outer_roots):
             continue
         for module_name in _imported_module_names(path):
             is_bootstrap = module_name == "src.bootstrap" or module_name.startswith(

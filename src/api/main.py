@@ -1,24 +1,22 @@
-"""`health` and `create_app`: the two plain functions that make up this layer's entire public
-contract for Phase 17.
+"""The HTTP transport entry point for VAOS.
 
-`health` answers exactly one question -- is this process itself up and able to answer a request
--- and answers it unconditionally: reaching this function's body at all *is* the liveness signal,
-so it calls nothing else, checks no inner-layer dependency, and cannot raise. This deliberately
-mirrors `cli.main`'s own "this layer's contract is this thin on purpose" precedent
-(`src.application.runner`'s own module docstring makes the same point for `build_pipeline`/
-`run_flow`): a readiness check that verifies a configured storage or vector backend is reachable
-would need to construct a concrete Port (via `src.bootstrap.wiring.build_storage`/
-`build_vector_store`) and is a genuinely different, larger contract that Phase 17's confirmed
-scope does not include.
-
-`create_app` assembles the ASGI application `uvicorn` serves, registering `health` at `GET
-/health` and nothing else. See this package's own `__init__.py` for why no other `src.*` import
-appears anywhere in this module.
+`health` remains a pure process-liveness check. The ASGI lifespan owns the
+application Runtime: it starts managed services before serving requests, stops
+them before it closes their backing resources, and leaves route behavior unchanged.
 """
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
+
+from src.bootstrap.architecture_decisions import (
+    build_architecture_decision_outbox_runtime_from_config,
+)
+from src.core.protocols import SupportsAsyncClose
+from src.runtime.runtime import Runtime
 
 #: HTTP path this layer's one Phase 17 operation is registered under.
 _HEALTH_PATH = "/health"
@@ -38,7 +36,10 @@ async def health() -> dict[str, str]:
     return {"status": "healthy"}
 
 
-def create_app() -> FastAPI:
+RuntimeFactory = Callable[[], Awaitable[tuple[Runtime, SupportsAsyncClose | None]]]
+
+
+def create_app(*, runtime_factory: RuntimeFactory | None = None) -> FastAPI:
     """Construct the API layer's ASGI application.
 
     Registers `health` at `GET /health` -- Phase 17's one confirmed operation -- and nothing
@@ -46,13 +47,36 @@ def create_app() -> FastAPI:
     registry, or `infrastructure` package is constructed or referenced. See this package's own
     `__init__.py` for why.
 
+    Args:
+        runtime_factory: Optional async factory for the application Runtime and its backing
+            resource. The default factory enables the durable outbox worker for SQLite and
+            PostgreSQL; the filesystem backend has no transactional outbox worker.
+
     Returns:
         A fully configured `FastAPI` application, ready for `uvicorn` to serve.
     """
     # `docs_url`/`redoc_url`/`openapi_url` are FastAPI's own auto-registered interactive-docs
     # routes, on by default. Phase 17's confirmed scope is exactly one endpoint, `GET /health`;
     # disabling these keeps that true literally, not just for hand-written routes.
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    factory = runtime_factory or build_architecture_decision_outbox_runtime_from_config
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        runtime, resource = await factory()
+        started = False
+        try:
+            await runtime.start()
+            started = True
+            yield
+        finally:
+            try:
+                if started:
+                    await runtime.stop()
+            finally:
+                if resource is not None:
+                    await resource.aclose()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_api_route(_HEALTH_PATH, health, methods=["GET"])
     return app
 

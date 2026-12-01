@@ -39,10 +39,12 @@ from typing import Any
 from uuid import UUID
 
 from src.core.logging import get_logger
+from src.domain.architecture_decisions import ArchitectureDecision
 from src.domain.entities import AnalysisArtifact, AnalysisRun, Finding, SourceFile, SourceRepository
 from src.domain.interfaces import (
     AnalysisArtifactStore,
     AnalysisRunRepository,
+    ArchitectureDecisionStore,
     FindingRepository,
     SourceFileRepository,
     SourceRepositoryStore,
@@ -56,6 +58,8 @@ from ..base import (
     analysis_artifact_to_dict,
     analysis_run_from_dict,
     analysis_run_to_dict,
+    architecture_decision_from_dict,
+    architecture_decision_to_dict,
     finding_from_dict,
     finding_to_dict,
     source_file_from_dict,
@@ -156,12 +160,34 @@ CREATE INDEX IF NOT EXISTS ix_analysis_artifacts_repository_id
 CREATE INDEX IF NOT EXISTS ix_analysis_artifacts_run_type
     ON analysis_artifacts (analysis_run_id, artifact_type);
 
+CREATE TABLE IF NOT EXISTS architecture_decisions (
+    id TEXT PRIMARY KEY, repository_id TEXT NOT NULL, status TEXT NOT NULL,
+    version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_architecture_decisions_repository_id ON architecture_decisions (repository_id);
+
 CREATE TABLE IF NOT EXISTS memory_records (
     id TEXT PRIMARY KEY, memory_type TEXT NOT NULL, content TEXT NOT NULL,
     metadata TEXT NOT NULL, entity_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_memory_records_type ON memory_records (memory_type);
 CREATE INDEX IF NOT EXISTS ix_memory_records_entity_id ON memory_records (entity_id);
+
+CREATE TABLE IF NOT EXISTS architecture_decision_outbox (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at TEXT NOT NULL,
+    locked_until TEXT,
+    processed_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_architecture_decision_outbox_due
+    ON architecture_decision_outbox (status, available_at, locked_until);
 """
 
 _SOURCE_REPOSITORY_COLUMNS = (
@@ -210,6 +236,17 @@ _FINDING_COLUMNS = (
     "updated_at",
 )
 
+_ARCHITECTURE_DECISION_COLUMNS = (
+    "id",
+    "repository_id",
+    "status",
+    "version",
+    "payload",
+    "created_at",
+    "updated_at",
+)
+
+
 _ANALYSIS_ARTIFACT_COLUMNS = (
     "id",
     "analysis_run_id",
@@ -222,7 +259,6 @@ _ANALYSIS_ARTIFACT_COLUMNS = (
     "created_at",
     "updated_at",
 )
-
 
 
 @dataclass(slots=True)
@@ -595,9 +631,7 @@ class SqliteSourceRepositoryStore(SourceRepositoryStore):
             StorageIntegrityError: If a repository with the same `id` or `source_uri` already
                 exists.
         """
-        await self._table.add(
-            str(entity.id), _encode_metadata(source_repository_to_dict(entity))
-        )
+        await self._table.add(str(entity.id), _encode_metadata(source_repository_to_dict(entity)))
 
     async def update(self, entity: SourceRepository) -> None:
         """Persist changes to an existing repository.
@@ -615,7 +649,9 @@ class SqliteSourceRepositoryStore(SourceRepositoryStore):
 
     async def list(self) -> list[SourceRepository]:
         """Retrieve every stored repository."""
-        return [source_repository_from_dict(_decode_metadata(r)) for r in await self._table.list_all()]
+        return [
+            source_repository_from_dict(_decode_metadata(r)) for r in await self._table.list_all()
+        ]
 
     async def get_by_source_uri(self, source_uri: str) -> SourceRepository | None:
         """Retrieve a repository by the location it was collected from."""
@@ -731,9 +767,7 @@ class SqliteFindingRepository(FindingRepository):
             conn: A `SqliteConnection`, as returned by `open_connection`. The schema must
                 already exist.
         """
-        self._table = _SqliteTable(
-            conn, table="findings", columns=_FINDING_COLUMNS, kind="Finding"
-        )
+        self._table = _SqliteTable(conn, table="findings", columns=_FINDING_COLUMNS, kind="Finding")
 
     async def get(self, entity_id: UUID) -> Finding | None:
         """Retrieve a finding by id."""
@@ -815,3 +849,263 @@ class SqliteAnalysisArtifactStore(AnalysisArtifactStore):
             for r in rows
             if r["artifact_type"] == artifact_type
         ]
+
+
+class SqliteArchitectureDecisionStore(ArchitectureDecisionStore):
+    """Persist architecture decisions with SQLite compare-and-swap transitions."""
+
+    def __init__(self, conn: SqliteConnection) -> None:
+        self._conn = conn
+        self._table = _SqliteTable(
+            conn,
+            table="architecture_decisions",
+            columns=_ARCHITECTURE_DECISION_COLUMNS,
+            kind="ArchitectureDecision",
+        )
+
+    @staticmethod
+    def _record(entity: ArchitectureDecision) -> dict[str, Any]:
+        payload = architecture_decision_to_dict(entity)
+        return {
+            "id": str(entity.id),
+            "repository_id": str(entity.repository_id),
+            "status": str(entity.status),
+            "version": entity.version,
+            "payload": payload,
+            "created_at": entity.created_at.isoformat(),
+            "updated_at": entity.updated_at.isoformat(),
+        }
+
+    async def get(self, decision_id: UUID) -> ArchitectureDecision | None:
+        row = await self._table.get(str(decision_id))
+        return architecture_decision_from_dict(_decode_payload(row)["payload"]) if row else None
+
+    async def add(self, decision: ArchitectureDecision) -> None:
+        await self._table.add(str(decision.id), _encode_payload(self._record(decision)))
+
+    async def list_by_repository(self, repository_id: UUID) -> list[ArchitectureDecision]:
+        rows = await self._table.list_where("repository_id", str(repository_id))
+        return [architecture_decision_from_dict(_decode_payload(row)["payload"]) for row in rows]
+
+    async def compare_and_swap_with_outbox(
+        self, decision: ArchitectureDecision, *, expected_version: int, event: Any
+    ) -> bool:
+        """Persist the transition and outbox event in one SQLite transaction."""
+        if decision.version != expected_version + 1:
+            return False
+        record = _encode_payload(self._record(decision))
+
+        def update() -> bool:
+            conn = self._conn.connection
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    "UPDATE architecture_decisions SET repository_id=?,status=?,version=?,payload=?,created_at=?,updated_at=? WHERE id=? AND version=?",
+                    (
+                        record["repository_id"],
+                        record["status"],
+                        record["version"],
+                        record["payload"],
+                        record["created_at"],
+                        record["updated_at"],
+                        str(decision.id),
+                        expected_version,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    return False
+                conn.execute(
+                    "INSERT INTO architecture_decision_outbox (id,event_type,aggregate_id,payload,status,attempts,available_at,created_at) VALUES (?,?,?,?, 'pending',0,?,?)",
+                    (
+                        str(event.id),
+                        event.event_type,
+                        str(event.aggregate_id),
+                        json.dumps(event.payload, allow_nan=False),
+                        decision.updated_at.isoformat(),
+                        decision.updated_at.isoformat(),
+                    ),
+                )
+                conn.commit()
+                return True
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise StorageConnectionError(f"decision/outbox transaction failed: {exc}") from exc
+
+        async with self._conn.lock:
+            return await asyncio.to_thread(update)
+
+    async def compare_and_swap(
+        self, decision: ArchitectureDecision, *, expected_version: int
+    ) -> bool:
+        if decision.version != expected_version + 1:
+            return False
+        record = _encode_payload(self._record(decision))
+
+        def _update() -> bool:
+            try:
+                cursor = self._conn.connection.execute(
+                    "UPDATE architecture_decisions SET repository_id = ?, status = ?, version = ?, "
+                    "payload = ?, created_at = ?, updated_at = ? WHERE id = ? AND version = ?",
+                    (
+                        record["repository_id"],
+                        record["status"],
+                        record["version"],
+                        record["payload"],
+                        record["created_at"],
+                        record["updated_at"],
+                        str(decision.id),
+                        expected_version,
+                    ),
+                )
+                self._conn.connection.commit()
+                return cursor.rowcount == 1
+            except sqlite3.Error as exc:
+                self._conn.connection.rollback()
+                raise StorageConnectionError(
+                    f"could not transition architecture decision: {exc}"
+                ) from exc
+
+        async with self._conn.lock:
+            return await asyncio.to_thread(_update)
+
+    async def replace_accepted_with_outbox(
+        self,
+        previous_id: UUID,
+        *,
+        expected_version: int,
+        previous: ArchitectureDecision,
+        replacement: ArchitectureDecision,
+        event: Any,
+    ) -> bool:
+        """Commit supersession, replacement, and its outbox event atomically."""
+        if (
+            previous.id != previous_id
+            or previous.version != expected_version + 1
+            or replacement.version != 2
+            or replacement.id == previous_id
+        ):
+            return False
+        old = _encode_payload(self._record(previous))
+        new = _encode_payload(self._record(replacement))
+
+        def replace() -> bool:
+            conn = self._conn.connection
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE architecture_decisions SET repository_id=?,status=?,version=?,payload=?,created_at=?,updated_at=? WHERE id=? AND version=?",
+                    (
+                        old["repository_id"],
+                        old["status"],
+                        old["version"],
+                        old["payload"],
+                        old["created_at"],
+                        old["updated_at"],
+                        str(previous_id),
+                        expected_version,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return False
+                conn.execute(
+                    "INSERT INTO architecture_decisions (id,repository_id,status,version,payload,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        str(replacement.id),
+                        new["repository_id"],
+                        new["status"],
+                        new["version"],
+                        new["payload"],
+                        new["created_at"],
+                        new["updated_at"],
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO architecture_decision_outbox (id,event_type,aggregate_id,payload,status,attempts,available_at,created_at) VALUES (?,?,?,?, 'pending',0,?,?)",
+                    (
+                        str(event.id),
+                        event.event_type,
+                        str(event.aggregate_id),
+                        json.dumps(event.payload, allow_nan=False),
+                        replacement.updated_at.isoformat(),
+                        replacement.updated_at.isoformat(),
+                    ),
+                )
+                conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return False
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise StorageConnectionError(
+                    f"decision replacement/outbox transaction failed: {exc}"
+                ) from exc
+
+        async with self._conn.lock:
+            return await asyncio.to_thread(replace)
+
+    async def replace_accepted(
+        self,
+        previous_id: UUID,
+        *,
+        expected_version: int,
+        previous: ArchitectureDecision,
+        replacement: ArchitectureDecision,
+    ) -> bool:
+        if previous.id != previous_id or previous.version != expected_version + 1:
+            return False
+        if replacement.version != 2 or replacement.id == previous_id:
+            return False
+        old_record = _encode_payload(self._record(previous))
+        new_record = _encode_payload(self._record(replacement))
+
+        def _replace() -> bool:
+            connection = self._conn.connection
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    "UPDATE architecture_decisions SET repository_id = ?, status = ?, version = ?, "
+                    "payload = ?, created_at = ?, updated_at = ? WHERE id = ? AND version = ?",
+                    (
+                        old_record["repository_id"],
+                        old_record["status"],
+                        old_record["version"],
+                        old_record["payload"],
+                        old_record["created_at"],
+                        old_record["updated_at"],
+                        str(previous_id),
+                        expected_version,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    connection.rollback()
+                    return False
+                connection.execute(
+                    "INSERT INTO architecture_decisions "
+                    "(id, repository_id, status, version, payload, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(replacement.id),
+                        new_record["repository_id"],
+                        new_record["status"],
+                        new_record["version"],
+                        new_record["payload"],
+                        new_record["created_at"],
+                        new_record["updated_at"],
+                    ),
+                )
+                connection.commit()
+                return True
+            except sqlite3.IntegrityError:
+                connection.rollback()
+                return False
+            except sqlite3.Error as exc:
+                connection.rollback()
+                raise StorageConnectionError(
+                    f"could not replace architecture decision: {exc}"
+                ) from exc
+
+        async with self._conn.lock:
+            return await asyncio.to_thread(_replace)
