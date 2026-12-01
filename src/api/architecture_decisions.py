@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.bootstrap.architecture_decisions import ArchitectureDecisionWorkflow
 from src.core.exceptions import NotFoundError, ValidationError
 
-from .auth import Principal, authenticate, require_roles
+from .auth import Principal, authenticate, require_repository_access, require_roles
 
 
 class StrictRequest(BaseModel):
@@ -54,6 +54,17 @@ class ReplaceBody(TransitionBody):
     repository_id: UUID
 
 
+async def _authorized_decision(request: Request, decision_id: UUID, principal: Principal) -> Any:
+    try:
+        decision = await _workflow(request).get(decision_id)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail={"code": "not_found", "message": str(exc)}
+        ) from exc
+    require_repository_access(principal, decision.repository_id)
+    return decision
+
+
 def _workflow(request: Request) -> ArchitectureDecisionWorkflow:
     workflow = getattr(request.app.state, "architecture_decision_workflow", None)
     if not isinstance(workflow, ArchitectureDecisionWorkflow):
@@ -91,6 +102,7 @@ router = APIRouter(
 async def propose(
     body: ProposalBody, request: Request, principal: Principal = proposer_access
 ) -> Any:
+    require_repository_access(principal, body.repository_id)
     return await _call(
         _workflow(request).create_proposal(
             repository_id=body.repository_id,
@@ -106,6 +118,7 @@ async def propose(
 async def list_decisions(
     repository_id: UUID, request: Request, principal: Principal = reader_access
 ) -> Any:
+    require_repository_access(principal, repository_id)
     return await _call(_workflow(request).list_by_repository(repository_id))
 
 
@@ -113,7 +126,8 @@ async def list_decisions(
 async def get_decision(
     decision_id: UUID, request: Request, principal: Principal = reader_access
 ) -> Any:
-    return await _call(_workflow(request).get(decision_id))
+    decision = await _authorized_decision(request, decision_id, principal)
+    return jsonable_encoder(decision)
 
 
 @router.post("/{decision_id}/accept")
@@ -123,6 +137,7 @@ async def accept(
     request: Request,
     principal: Principal = reviewer_access,
 ) -> Any:
+    await _authorized_decision(request, decision_id, principal)
     return await _call(
         _workflow(request).accept(
             decision_id,
@@ -142,6 +157,7 @@ async def reject(
     request: Request,
     principal: Principal = reviewer_access,
 ) -> Any:
+    await _authorized_decision(request, decision_id, principal)
     return await _call(
         _workflow(request).reject(
             decision_id,
@@ -160,6 +176,7 @@ async def revoke(
     request: Request,
     principal: Principal = reviewer_access,
 ) -> Any:
+    await _authorized_decision(request, decision_id, principal)
     return await _call(
         _workflow(request).revoke(
             decision_id,
@@ -178,6 +195,8 @@ async def replace(
     request: Request,
     principal: Principal = reviewer_access,
 ) -> Any:
+    await _authorized_decision(request, decision_id, principal)
+    require_repository_access(principal, body.repository_id)
     return await _call(
         _workflow(request).replace_new(
             decision_id,

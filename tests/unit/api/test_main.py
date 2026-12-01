@@ -192,7 +192,7 @@ def test_architecture_decision_routes_reject_missing_bearer_token(
 ) -> None:
     monkeypatch.setenv(
         "VAOS_API_CREDENTIALS",
-        '[{"token":"unit-test-token-00000000000000000000000000000000","subject":"reader","roles":["reader"]}]',
+        '[{"token":"unit-test-token-00000000000000000000000000000000","subject":"reader","roles":["reader"],"repositories":["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000123","00000000-0000-0000-0000-000000000321","00000000-0000-0000-0000-000000000456","00000000-0000-0000-0000-000000000457"]}]',
     )
     client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
     response = client.get(
@@ -216,7 +216,7 @@ def test_architecture_decision_api_create_and_read_end_to_end(
 
     monkeypatch.setenv(
         "VAOS_API_CREDENTIALS",
-        '[{"token":"integration-test-token-00000000000000000000000000000000","subject":"test-user","roles":["reader","proposer","reviewer"]}]',
+        '[{"token":"integration-test-token-00000000000000000000000000000000","subject":"test-user","roles":["reader","proposer","reviewer"],"repositories":["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000123","00000000-0000-0000-0000-000000000321","00000000-0000-0000-0000-000000000456","00000000-0000-0000-0000-000000000457"]}]',
     )
     database_path = tmp_path / "decision-api.db"
 
@@ -278,7 +278,7 @@ def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
 
     monkeypatch.setenv(
         "VAOS_API_CREDENTIALS",
-        '[{"token":"integration-test-token-00000000000000000000000000000000","subject":"test-user","roles":["reader","proposer","reviewer"]}]',
+        '[{"token":"integration-test-token-00000000000000000000000000000000","subject":"test-user","roles":["reader","proposer","reviewer"],"repositories":["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000123","00000000-0000-0000-0000-000000000321","00000000-0000-0000-0000-000000000456","00000000-0000-0000-0000-000000000457"]}]',
     )
     database_path = tmp_path / "decision-api-lifecycle.db"
 
@@ -391,7 +391,22 @@ def test_reader_cannot_create_decisions_and_client_cannot_choose_actor(
     token = "reader-only-token-00000000000000000000000000000000"
     monkeypatch.setenv(
         "VAOS_API_CREDENTIALS",
-        json.dumps([{"token": token, "subject": "read-only-user", "roles": ["reader"]}]),
+        json.dumps(
+            [
+                {
+                    "token": token,
+                    "subject": "read-only-user",
+                    "roles": ["reader"],
+                    "repositories": [
+                        "00000000-0000-0000-0000-000000000001",
+                        "00000000-0000-0000-0000-000000000123",
+                        "00000000-0000-0000-0000-000000000321",
+                        "00000000-0000-0000-0000-000000000456",
+                        "00000000-0000-0000-0000-000000000457",
+                    ],
+                }
+            ]
+        ),
     )
     client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
     response = client.post(
@@ -416,7 +431,22 @@ def test_api_rejects_caller_supplied_audit_identity(
     token = "proposal-token-00000000000000000000000000000000"
     monkeypatch.setenv(
         "VAOS_API_CREDENTIALS",
-        json.dumps([{"token": token, "subject": "trusted-user", "roles": ["proposer"]}]),
+        json.dumps(
+            [
+                {
+                    "token": token,
+                    "subject": "trusted-user",
+                    "roles": ["proposer"],
+                    "repositories": [
+                        "00000000-0000-0000-0000-000000000001",
+                        "00000000-0000-0000-0000-000000000123",
+                        "00000000-0000-0000-0000-000000000321",
+                        "00000000-0000-0000-0000-000000000456",
+                        "00000000-0000-0000-0000-000000000457",
+                    ],
+                }
+            ]
+        ),
     )
     client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
     response = client.post(
@@ -431,3 +461,82 @@ def test_api_rejects_caller_supplied_audit_identity(
         },
     )
     assert response.status_code == 422
+
+
+def test_repository_scope_denies_access_outside_granted_repositories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    token = "scoped-reader-token-00000000000000000000000000000000"
+    denied_repository = "00000000-0000-0000-0000-000000000222"
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        json.dumps(
+            [
+                {
+                    "token": token,
+                    "subject": "scoped-reader",
+                    "roles": ["reader"],
+                    "repositories": ["00000000-0000-0000-0000-000000000111"],
+                }
+            ]
+        ),
+    )
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": f"Bearer {token}"},
+        params={"repository_id": denied_repository},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "repository_access_denied"
+
+
+def test_repository_scope_configuration_is_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    token = "unscoped-reader-token-00000000000000000000000000000000"
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        json.dumps([{"token": token, "subject": "unscoped", "roles": ["reader"]}]),
+    )
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": f"Bearer {token}"},
+        params={"repository_id": "00000000-0000-0000-0000-000000000111"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "api_auth_configuration_invalid"
+
+
+def test_non_admin_cannot_use_wildcard_repository_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    token = "wildcard-reader-token-00000000000000000000000000000000"
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        json.dumps(
+            [
+                {
+                    "token": token,
+                    "subject": "wildcard-reader",
+                    "roles": ["reader"],
+                    "repositories": ["*"],
+                }
+            ]
+        ),
+    )
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        headers={"Authorization": f"Bearer {token}"},
+        params={"repository_id": "00000000-0000-0000-0000-000000000111"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "api_auth_configuration_invalid"
