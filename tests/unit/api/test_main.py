@@ -259,3 +259,119 @@ def test_architecture_decision_api_create_and_read_end_to_end(
         )
         assert listed.status_code == 200
         assert len(listed.json()) == 1
+
+
+def test_architecture_decision_api_accept_replace_revoke_and_conflicts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sqlite3
+
+    from src.bootstrap.architecture_decisions import build_architecture_decision_api_context
+    from src.core.config import AppConfig
+
+    monkeypatch.setenv("VAOS_API_BEARER_TOKEN", "integration-test-token")
+    database_path = tmp_path / "decision-api-lifecycle.db"
+
+    async def context_factory():
+        return await build_architecture_decision_api_context(
+            AppConfig(
+                raw={"storage": {"backend": "sqlite", "sqlite": {"path": str(database_path)}}}
+            )
+        )
+
+    with TestClient(api_main.create_app(context_factory=context_factory)) as client:
+        repository_id = "00000000-0000-0000-0000-000000000321"
+        headers = {"Authorization": "Bearer integration-test-token"}
+        proposal = client.post(
+            "/api/v1/architecture-decisions",
+            headers=headers,
+            json={
+                "repository_id": repository_id,
+                "title": "Initial storage decision",
+                "context": "The service needs durable local state.",
+                "decision": "Use SQLite.",
+                "proposed_by": "test-suite",
+            },
+        )
+        assert proposal.status_code == 201, proposal.text
+        previous_id = proposal.json()["id"]
+
+        accepted = client.post(
+            f"/api/v1/architecture-decisions/{previous_id}/accept",
+            headers=headers,
+            json={
+                "expected_version": 1,
+                "actor": "reviewer",
+                "rationale": "The local deployment needs a durable store.",
+                "reference": "review-accept-001",
+                "expected_package_path": ["src", "storage"],
+            },
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["status"] == "accepted"
+
+        stale = client.post(
+            f"/api/v1/architecture-decisions/{previous_id}/revoke",
+            headers=headers,
+            json={
+                "expected_version": 1,
+                "actor": "reviewer",
+                "reason": "Stale update must fail.",
+                "reference": "review-stale-001",
+            },
+        )
+        assert stale.status_code == 409, stale.text
+
+        replacement_response = client.post(
+            f"/api/v1/architecture-decisions/{previous_id}/replace",
+            headers=headers,
+            json={
+                "repository_id": repository_id,
+                "title": "Revised storage decision",
+                "context": "The service now requires a revised storage policy.",
+                "decision": "Use SQLite with a transactional outbox.",
+                "proposed_by": "test-suite",
+                "expected_version": 2,
+                "actor": "reviewer",
+                "rationale": "The revised design includes reliable event delivery.",
+                "reason": "The original decision does not cover event delivery.",
+                "reference": "review-replace-001",
+                "expected_package_path": ["src", "storage"],
+            },
+        )
+        assert replacement_response.status_code == 201, replacement_response.text
+        replacement = replacement_response.json()
+        assert replacement["status"] == "accepted"
+        replacement_id = replacement["id"]
+
+        previous = client.get(f"/api/v1/architecture-decisions/{previous_id}", headers=headers)
+        assert previous.status_code == 200
+        assert previous.json()["status"] == "superseded"
+
+        revoked = client.post(
+            f"/api/v1/architecture-decisions/{replacement_id}/revoke",
+            headers=headers,
+            json={
+                "expected_version": 2,
+                "actor": "reviewer",
+                "reason": "The revised decision is no longer valid.",
+                "reference": "review-revoke-001",
+            },
+        )
+        assert revoked.status_code == 200, revoked.text
+        assert revoked.json()["status"] == "revoked"
+
+        missing = client.get(
+            "/api/v1/architecture-decisions/00000000-0000-0000-0000-000000000999",
+            headers=headers,
+        )
+        assert missing.status_code == 404
+
+    with sqlite3.connect(database_path) as connection:
+        event_types = [
+            row[0]
+            for row in connection.execute(
+                "SELECT event_type FROM architecture_decision_outbox ORDER BY created_at, id"
+            ).fetchall()
+        ]
+    assert sorted(event_types) == sorted(["accepted", "replaced", "revoked"])
