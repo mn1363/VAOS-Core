@@ -55,6 +55,7 @@ from src.domain.entities import AnalysisRunStatus, SourceRepository
 from src.domain.interfaces import (
     AnalysisArtifactStore,
     AnalysisRunRepository,
+    ArchitectureDecisionStore,
     FindingRepository,
     SourceFileRepository,
     SourceRepositoryStore,
@@ -69,6 +70,7 @@ from src.repository.workspace import FilesystemWorkspaceManager
 from src.storage.filesystem.driver import (
     FilesystemAnalysisArtifactStore,
     FilesystemAnalysisRunRepository,
+    FilesystemArchitectureDecisionStore,
     FilesystemFindingRepository,
     FilesystemSourceFileRepository,
     FilesystemSourceRepositoryStore,
@@ -77,6 +79,7 @@ from src.storage.filesystem.memory import FilesystemMemoryStore
 from src.storage.postgres.driver import (
     PostgresAnalysisArtifactStore,
     PostgresAnalysisRunRepository,
+    PostgresArchitectureDecisionStore,
     PostgresFindingRepository,
     PostgresSourceFileRepository,
     PostgresSourceRepositoryStore,
@@ -90,6 +93,7 @@ from src.storage.qdrant.driver import QdrantVectorStore
 from src.storage.sqlite.driver import (
     SqliteAnalysisArtifactStore,
     SqliteAnalysisRunRepository,
+    SqliteArchitectureDecisionStore,
     SqliteFindingRepository,
     SqliteSourceFileRepository,
     SqliteSourceRepositoryStore,
@@ -218,6 +222,7 @@ class StorageBundle:
     analysis_artifact_store: AnalysisArtifactStore
     memory_store: MemoryStore
     resource: SupportsAsyncClose | None
+    architecture_decision_store: ArchitectureDecisionStore | None = None
     architecture_decision_outbox_store: (
         SqliteArchitectureDecisionOutboxStore | PostgresArchitectureDecisionOutboxStore | None
     ) = None
@@ -325,6 +330,7 @@ async def build_storage(config: AppConfig) -> StorageBundle:
             finding_repository=FilesystemFindingRepository(root),
             analysis_artifact_store=FilesystemAnalysisArtifactStore(root),
             memory_store=FilesystemMemoryStore(root),
+            architecture_decision_store=FilesystemArchitectureDecisionStore(root),
             resource=None,
         )
 
@@ -340,6 +346,7 @@ async def build_storage(config: AppConfig) -> StorageBundle:
             finding_repository=SqliteFindingRepository(sqlite_connection),
             analysis_artifact_store=SqliteAnalysisArtifactStore(sqlite_connection),
             memory_store=SqliteMemoryStore(sqlite_connection),
+            architecture_decision_store=SqliteArchitectureDecisionStore(sqlite_connection),
             resource=_CallbackCloser(
                 functools.partial(_sqlite_close_connection, sqlite_connection)
             ),
@@ -364,6 +371,7 @@ async def build_storage(config: AppConfig) -> StorageBundle:
             finding_repository=PostgresFindingRepository(postgres_connection),
             analysis_artifact_store=PostgresAnalysisArtifactStore(postgres_connection),
             memory_store=PostgresMemoryStore(postgres_connection),
+            architecture_decision_store=PostgresArchitectureDecisionStore(postgres_connection),
             resource=_CallbackCloser(
                 functools.partial(_postgres_close_connection, postgres_connection)
             ),

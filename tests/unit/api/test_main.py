@@ -39,11 +39,15 @@ def test_health_returns_healthy_status() -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_create_app_registers_exactly_one_route() -> None:
-    """Phase 17's confirmed scope is exactly one operation: `GET /health`, and nothing else."""
+def test_create_app_registers_health_and_architecture_decision_routes() -> None:
+    """The app exposes liveness plus the authenticated architecture-decision API."""
     app = api_main.create_app()
     paths = {getattr(route, "path", None) for route in app.routes}
-    assert paths == {"/health"}
+    decision_paths = {route.path for route in api_main.architecture_decisions_router.routes}
+    assert "/health" in paths
+    assert "/api/v1/architecture-decisions" in decision_paths
+    assert "/api/v1/architecture-decisions/{decision_id}/accept" in decision_paths
+    assert "/api/v1/architecture-decisions/{decision_id}/replace" in decision_paths
 
 
 def test_get_health_returns_200_and_expected_body() -> None:
@@ -168,3 +172,90 @@ def test_default_app_lifespan_runs_sqlite_outbox_runtime(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='architecture_decision_outbox'"
         ).fetchall()
     assert statuses == [("architecture_decision_outbox",)]
+
+
+def test_architecture_decision_routes_fail_closed_when_token_is_not_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VAOS_API_BEARER_TOKEN", raising=False)
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        params={"repository_id": "00000000-0000-0000-0000-000000000001"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "api_auth_not_configured"
+
+
+def test_architecture_decision_routes_reject_missing_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VAOS_API_BEARER_TOKEN", "test-secret")
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    response = client.get(
+        "/api/v1/architecture-decisions",
+        params={"repository_id": "00000000-0000-0000-0000-000000000001"},
+    )
+    assert response.status_code == 401
+
+
+async def _empty_runtime():
+    from src.runtime.runtime import Runtime
+
+    return Runtime([]), None
+
+
+def test_architecture_decision_api_create_and_read_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src.bootstrap.architecture_decisions import build_architecture_decision_api_context
+    from src.core.config import AppConfig
+
+    monkeypatch.setenv("VAOS_API_BEARER_TOKEN", "integration-test-token")
+    database_path = tmp_path / "decision-api.db"
+
+    async def context_factory():
+        return await build_architecture_decision_api_context(
+            AppConfig(
+                raw={"storage": {"backend": "sqlite", "sqlite": {"path": str(database_path)}}}
+            )
+        )
+
+    with TestClient(api_main.create_app(context_factory=context_factory)) as client:
+        repository_id = "00000000-0000-0000-0000-000000000123"
+        headers = {"Authorization": "Bearer integration-test-token"}
+        created = client.post(
+            "/api/v1/architecture-decisions",
+            headers=headers,
+            json={
+                "repository_id": repository_id,
+                "title": "Use SQLite for local state",
+                "context": "The local runtime needs durable storage.",
+                "decision": "Use SQLite.",
+                "proposed_by": "test-suite",
+            },
+        )
+        assert created.status_code == 201, created.text
+        decision_id = created.json()["id"]
+        fetched = client.get(f"/api/v1/architecture-decisions/{decision_id}", headers=headers)
+        assert fetched.status_code == 200
+        assert fetched.json()["status"] == "proposed"
+        rejected = client.post(
+            f"/api/v1/architecture-decisions/{decision_id}/reject",
+            headers=headers,
+            json={
+                "expected_version": 1,
+                "actor": "reviewer",
+                "reason": "The proposal needs more evidence.",
+                "reference": "test-review-001",
+            },
+        )
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["status"] == "rejected"
+        listed = client.get(
+            "/api/v1/architecture-decisions",
+            params={"repository_id": repository_id},
+            headers=headers,
+        )
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1

@@ -1,5 +1,5 @@
 """HTTP transport and process composition boundary for VAOS.
 
-The API exposes the health route and owns the ASGI startup/shutdown bridge to
-the outer bootstrap Runtime. It does not own business logic or storage drivers.
+The API exposes public liveness and authenticated architecture-decision routes.
+It owns the ASGI startup/shutdown bridge, but not business logic or storage drivers.
 """

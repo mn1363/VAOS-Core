@@ -31,6 +31,62 @@ class ArchitectureDecisionWorkflow:
         self._decisions = decisions
         self._memory = memory
 
+    async def propose(self, decision: ArchitectureDecision) -> ArchitectureDecision:
+        return await self._decisions.propose(decision)
+
+    async def create_proposal(
+        self, *, repository_id: UUID, title: str, context: str, decision: str, proposed_by: str
+    ) -> ArchitectureDecision:
+        return await self._decisions.propose(
+            ArchitectureDecision(
+                repository_id=repository_id,
+                title=title,
+                context=context,
+                decision=decision,
+                proposed_by=proposed_by,
+            )
+        )
+
+    async def replace_new(
+        self,
+        previous_id: UUID,
+        *,
+        repository_id: UUID,
+        title: str,
+        context: str,
+        decision: str,
+        proposed_by: str,
+        expected_version: int,
+        actor: str,
+        rationale: str,
+        reason: str,
+        reference: str,
+        expected_package_path: Sequence[str],
+    ) -> ArchitectureDecision:
+        replacement = ArchitectureDecision(
+            repository_id=repository_id,
+            title=title,
+            context=context,
+            decision=decision,
+            proposed_by=proposed_by,
+        )
+        return await self.replace(
+            previous_id,
+            replacement,
+            expected_version=expected_version,
+            actor=actor,
+            rationale=rationale,
+            reason=reason,
+            reference=reference,
+            expected_package_path=expected_package_path,
+        )
+
+    async def get(self, decision_id: UUID) -> ArchitectureDecision:
+        return await self._decisions.get(decision_id)
+
+    async def list_by_repository(self, repository_id: UUID) -> list[ArchitectureDecision]:
+        return await self._decisions.list_by_repository(repository_id)
+
     async def accept(
         self,
         decision_id: UUID,
@@ -255,3 +311,28 @@ async def build_architecture_decision_outbox_runtime_from_config(
     projector = ArchitectureDecisionMemoryProjector(storage.memory_store)
     runtime = build_architecture_decision_outbox_runtime(outbox_store, projector)
     return runtime, storage.resource
+
+
+async def build_architecture_decision_api_context(
+    config: AppConfig | None = None,
+) -> tuple[Runtime, SupportsAsyncClose | None, ArchitectureDecisionWorkflow]:
+    """Build API workflow and outbox runtime over one shared storage bundle."""
+    from src.application.architecture_decision_memory import ArchitectureDecisionMemoryProjector
+
+    resolved_config = config if config is not None else load_config()
+    storage = await build_storage(resolved_config)
+    if storage.architecture_decision_store is None:
+        if storage.resource is not None:
+            await storage.resource.aclose()
+        raise RuntimeError("configured storage backend has no architecture decision store")
+    projector = ArchitectureDecisionMemoryProjector(storage.memory_store)
+    service = ArchitectureDecisionService(storage.architecture_decision_store)
+    workflow = ArchitectureDecisionWorkflow(service, projector)
+    runtime = (
+        build_architecture_decision_outbox_runtime(
+            storage.architecture_decision_outbox_store, projector
+        )
+        if storage.architecture_decision_outbox_store is not None
+        else Runtime([])
+    )
+    return runtime, storage.resource, workflow

@@ -1,8 +1,9 @@
 """The HTTP transport entry point for VAOS.
 
-`health` remains a pure process-liveness check. The ASGI lifespan owns the
-application Runtime: it starts managed services before serving requests, stops
-them before it closes their backing resources, and leaves route behavior unchanged.
+`GET /health` remains a public process-liveness check. The authenticated
+architecture-decision routes use a workflow and Runtime built from one shared
+storage bundle. The ASGI lifespan starts managed services before serving requests
+and stops them before it closes their backing resources.
 """
 
 from __future__ import annotations
@@ -13,12 +14,16 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from src.bootstrap.architecture_decisions import (
+    ArchitectureDecisionWorkflow,
+    build_architecture_decision_api_context,
     build_architecture_decision_outbox_runtime_from_config,
 )
 from src.core.protocols import SupportsAsyncClose
 from src.runtime.runtime import Runtime
 
-#: HTTP path this layer's one Phase 17 operation is registered under.
+from .architecture_decisions import router as architecture_decisions_router
+
+#: Public process-liveness path.
 _HEALTH_PATH = "/health"
 
 
@@ -37,15 +42,21 @@ async def health() -> dict[str, str]:
 
 
 RuntimeFactory = Callable[[], Awaitable[tuple[Runtime, SupportsAsyncClose | None]]]
+ContextFactory = Callable[
+    [], Awaitable[tuple[Runtime, SupportsAsyncClose | None, ArchitectureDecisionWorkflow]]
+]
 
 
-def create_app(*, runtime_factory: RuntimeFactory | None = None) -> FastAPI:
+def create_app(
+    *,
+    runtime_factory: RuntimeFactory | None = None,
+    context_factory: ContextFactory | None = None,
+) -> FastAPI:
     """Construct the API layer's ASGI application.
 
-    Registers `health` at `GET /health` -- Phase 17's one confirmed operation -- and nothing
-    else. Builds a plain `FastAPI` instance directly; no dependency-injection container, plugin
-    registry, or `infrastructure` package is constructed or referenced. See this package's own
-    `__init__.py` for why.
+    Registers the public liveness route and the authenticated architecture-decision router.
+    Builds a plain `FastAPI` instance directly; no dependency-injection container, plugin
+    registry, or `infrastructure` package is constructed or referenced.
 
     Args:
         runtime_factory: Optional async factory for the application Runtime and its backing
@@ -56,13 +67,19 @@ def create_app(*, runtime_factory: RuntimeFactory | None = None) -> FastAPI:
         A fully configured `FastAPI` application, ready for `uvicorn` to serve.
     """
     # `docs_url`/`redoc_url`/`openapi_url` are FastAPI's own auto-registered interactive-docs
-    # routes, on by default. Phase 17's confirmed scope is exactly one endpoint, `GET /health`;
-    # disabling these keeps that true literally, not just for hand-written routes.
+    # routes, on by default. Keep API documentation disabled until an explicit
+    # documentation and access-control policy is defined.
     factory = runtime_factory or build_architecture_decision_outbox_runtime_from_config
+    context_builder = context_factory or build_architecture_decision_api_context
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        runtime, resource = await factory()
+        workflow: ArchitectureDecisionWorkflow | None = None
+        if runtime_factory is None:
+            runtime, resource, workflow = await context_builder()
+        else:
+            runtime, resource = await factory()
+        app.state.architecture_decision_workflow = workflow
         started = False
         try:
             await runtime.start()
@@ -75,9 +92,11 @@ def create_app(*, runtime_factory: RuntimeFactory | None = None) -> FastAPI:
             finally:
                 if resource is not None:
                     await resource.aclose()
+                app.state.architecture_decision_workflow = None
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_api_route(_HEALTH_PATH, health, methods=["GET"])
+    app.include_router(architecture_decisions_router)
     return app
 
 
