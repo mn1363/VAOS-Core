@@ -70,7 +70,6 @@ class VaosApiService(win32serviceutil.ServiceFramework):  # type: ignore[misc]
             self._server = uvicorn.Server(config)
             if not self._stop_requested:
                 self._server.run()
-            servicemanager.LogInfoMsg("VAOS Core API service stopped")
         except Exception:
             logging.getLogger(__name__).exception("VAOS Core API service failed")
             raise
