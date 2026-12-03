@@ -6,7 +6,7 @@ requires-python = ">=3.13"
 dependencies = [
     "pyyaml>=6.0",
     "asyncpg>=0.30,<0.31",
-    "qdrant-client>=1.9,<1.10",
+    "qdrant-client>=1.9,<1.21",
     "fastapi>=0.141.1",
     "uvicorn>=0.52.4",
     "pywin32>=312; sys_platform == 'win32'",
