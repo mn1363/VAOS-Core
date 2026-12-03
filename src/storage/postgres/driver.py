@@ -446,10 +446,18 @@ class _PostgresTable:
                 present) already JSON-encoded by the caller via `_encode_metadata`.
             kind: Human-readable entity type name, used only to compose error messages.
         """
+        if not table.isidentifier() or not columns or any(not column.isidentifier() for column in columns):
+            raise ValueError("table and column names must be valid internal SQL identifiers")
+        if len(set(columns)) != len(columns):
+            raise ValueError("column names must be unique")
         self._conn = conn
         self._table = table
         self._columns = columns
         self._kind = kind
+
+    def _validate_column(self, column: str) -> None:
+        if column not in self._columns:
+            raise ValueError(f"unsupported column name: {column!r}")
 
     async def get(self, entity_id: str) -> dict[str, Any] | None:
         """Retrieve one row by its `id` column.
@@ -475,9 +483,10 @@ class _PostgresTable:
         Raises:
             StorageConnectionError: If the query fails.
         """
+        self._validate_column(column)
         try:
             record = await self._conn.fetchrow(
-                f"SELECT * FROM {self._table} WHERE {column} = $1", value
+                f"SELECT * FROM {self._table} WHERE {column} = $1", value  # nosec B608
             )
         except asyncpg.PostgresError as exc:
             raise StorageConnectionError(
@@ -506,12 +515,14 @@ class _PostgresTable:
         Raises:
             StorageConnectionError: If the query fails.
         """
+        if column is not None:
+            self._validate_column(column)
         try:
             if column is None:
-                records = await self._conn.fetch(f"SELECT * FROM {self._table}")
+                records = await self._conn.fetch(f"SELECT * FROM {self._table}")  # nosec B608
             else:
                 records = await self._conn.fetch(
-                    f"SELECT * FROM {self._table} WHERE {column} = $1", value
+                    f"SELECT * FROM {self._table} WHERE {column} = $1", value  # nosec B608
                 )
         except asyncpg.PostgresError as exc:
             raise StorageConnectionError(
@@ -536,7 +547,7 @@ class _PostgresTable:
         values = [record[c] for c in self._columns]
         try:
             await self._conn.execute(
-                f"INSERT INTO {self._table} ({column_list}) VALUES ({placeholders})", *values
+                f"INSERT INTO {self._table} ({column_list}) VALUES ({placeholders})", *values  # nosec B608
             )
         except asyncpg.UniqueViolationError as exc:
             raise StorageIntegrityError(
@@ -567,7 +578,7 @@ class _PostgresTable:
         values = [record[c] for c in set_columns] + [entity_id]
         try:
             status = await self._conn.execute(
-                f"UPDATE {self._table} SET {assignments} WHERE id = {id_placeholder}", *values
+                f"UPDATE {self._table} SET {assignments} WHERE id = {id_placeholder}", *values  # nosec B608
             )
         except asyncpg.UniqueViolationError as exc:
             raise StorageIntegrityError(
@@ -594,10 +605,10 @@ class _PostgresTable:
             StorageConnectionError: If the delete fails.
         """
         try:
-            await self._conn.execute(f"DELETE FROM {self._table} WHERE id = $1", entity_id)
+            await self._conn.execute(f"DELETE FROM {self._table} WHERE id = $1", entity_id)  # nosec B608
         except asyncpg.PostgresError as exc:
             raise StorageConnectionError(
-                f"could not delete from '{self._table}': {exc}",
+                f"delete operation failed for {self._kind}: {exc}",
                 details={"table": self._table},
             ) from exc
 

@@ -576,3 +576,15 @@ async def test_architecture_decision_replacement_conflict_rolls_back(
     )
     assert (await store.get(old.id)).status.value == "accepted"  # type: ignore[union-attr]
     assert (await store.get(duplicate.id)).status.value == "proposed"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_postgres_table_rejects_untrusted_column_names() -> None:
+    """Column names must be selected from the internal schema allowlist."""
+    store = PostgresSourceRepositoryStore(FakeAsyncpgConnection())
+
+    with pytest.raises(ValueError, match="unsupported column name"):
+        await store._table.get_where("id; DROP TABLE source_repositories", "value")
+
+    with pytest.raises(ValueError, match="unsupported column name"):
+        await store._table.list_where("id OR 1=1", "value")

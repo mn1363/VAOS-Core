@@ -406,10 +406,18 @@ class _SqliteTable:
                 present) already JSON-encoded by the caller via `_encode_metadata`.
             kind: Human-readable entity type name, used only to compose error messages.
         """
+        if not table.isidentifier() or not columns or any(not column.isidentifier() for column in columns):
+            raise ValueError("table and column names must be valid internal SQL identifiers")
+        if len(set(columns)) != len(columns):
+            raise ValueError("column names must be unique")
         self._conn = conn
         self._table = table
         self._columns = columns
         self._kind = kind
+
+    def _validate_column(self, column: str) -> None:
+        if column not in self._columns:
+            raise ValueError(f"unsupported column name: {column!r}")
 
     async def get(self, entity_id: str) -> dict[str, Any] | None:
         """Retrieve one row by its `id` column.
@@ -435,11 +443,12 @@ class _SqliteTable:
         Raises:
             StorageConnectionError: If the query fails.
         """
+        self._validate_column(column)
 
         def _query() -> sqlite3.Row | None:
             try:
                 cursor = self._conn.connection.execute(
-                    f"SELECT * FROM {self._table} WHERE {column} = ?", (value,)
+                    f"SELECT * FROM {self._table} WHERE {column} = ?", (value,)  # nosec B608
                 )
                 row: sqlite3.Row | None = cursor.fetchone()
                 return row
@@ -473,14 +482,16 @@ class _SqliteTable:
         Raises:
             StorageConnectionError: If the query fails.
         """
+        if column is not None:
+            self._validate_column(column)
 
         def _query() -> list[sqlite3.Row]:
             try:
                 if column is None:
-                    cursor = self._conn.connection.execute(f"SELECT * FROM {self._table}")
+                    cursor = self._conn.connection.execute(f"SELECT * FROM {self._table}")  # nosec B608
                 else:
                     cursor = self._conn.connection.execute(
-                        f"SELECT * FROM {self._table} WHERE {column} = ?", (value,)
+                        f"SELECT * FROM {self._table} WHERE {column} = ?", (value,)  # nosec B608
                     )
                 return cursor.fetchall()
             except sqlite3.Error as exc:
@@ -511,7 +522,7 @@ class _SqliteTable:
         def _insert() -> None:
             try:
                 self._conn.connection.execute(
-                    f"INSERT INTO {self._table} ({column_list}) VALUES ({placeholders})", values
+                    f"INSERT INTO {self._table} ({column_list}) VALUES ({placeholders})", values  # nosec B608
                 )
                 self._conn.connection.commit()
             except sqlite3.IntegrityError as exc:
@@ -550,7 +561,7 @@ class _SqliteTable:
         def _update() -> None:
             try:
                 cursor = self._conn.connection.execute(
-                    f"UPDATE {self._table} SET {assignments} WHERE id = ?", values
+                    f"UPDATE {self._table} SET {assignments} WHERE id = ?", values  # nosec B608
                 )
                 if cursor.rowcount == 0:
                     self._conn.connection.rollback()
@@ -587,13 +598,13 @@ class _SqliteTable:
         def _delete() -> None:
             try:
                 self._conn.connection.execute(
-                    f"DELETE FROM {self._table} WHERE id = ?", (entity_id,)
+                    f"DELETE FROM {self._table} WHERE id = ?", (entity_id,)  # nosec B608
                 )
                 self._conn.connection.commit()
             except sqlite3.Error as exc:
                 self._conn.connection.rollback()
                 raise StorageConnectionError(
-                    f"could not delete from '{self._table}': {exc}",
+                    f"delete operation failed for {self._kind}: {exc}",
                     details={"table": self._table},
                 ) from exc
 

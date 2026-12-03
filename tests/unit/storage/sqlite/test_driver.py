@@ -512,3 +512,15 @@ async def test_outbox_insert_failure_rolls_back_decision_transition(conn: Sqlite
         conn.connection.execute("SELECT COUNT(*) FROM architecture_decision_outbox").fetchone()[0]
         == 0
     )
+
+
+@pytest.mark.asyncio
+async def test_sqlite_table_rejects_untrusted_column_names(conn: SqliteConnection) -> None:
+    """Column names must be selected from the internal schema allowlist."""
+    store = SqliteSourceRepositoryStore(conn)
+
+    with pytest.raises(ValueError, match="unsupported column name"):
+        await store._table.get_where("id; DROP TABLE source_repositories", "value")
+
+    with pytest.raises(ValueError, match="unsupported column name"):
+        await store._table.list_where("id OR 1=1", "value")

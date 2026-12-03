@@ -40,3 +40,9 @@ jobs:
 
       - name: Run strict MyPy
         run: python -m mypy --strict src
+
+      - name: Audit dependencies
+        run: python -m pip_audit --skip-editable
+
+      - name: Run Bandit security checks
+        run: python -m bandit -r src -ll
