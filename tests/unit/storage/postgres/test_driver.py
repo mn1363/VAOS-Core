@@ -39,6 +39,7 @@ from src.storage.postgres.driver import (
     PostgresFindingRepository,
     PostgresSourceFileRepository,
     PostgresSourceRepositoryStore,
+    _PostgresTable,
 )
 
 from tests.unit.storage._fixtures import (
@@ -50,11 +51,11 @@ from tests.unit.storage._fixtures import (
     make_source_repository,
 )
 
-_INSERT_RE = re.compile(r"INSERT INTO (\w+) \(([\w, ]+)\) VALUES", re.IGNORECASE)
-_UPDATE_RE = re.compile(r"UPDATE (\w+) SET (.+) WHERE id = \$(\d+)", re.IGNORECASE)
-_DELETE_RE = re.compile(r"DELETE FROM (\w+) WHERE id = \$1", re.IGNORECASE)
-_SELECT_ALL_RE = re.compile(r"SELECT \* FROM (\w+)$", re.IGNORECASE)
-_SELECT_WHERE_RE = re.compile(r"SELECT \* FROM (\w+) WHERE (\w+) = \$1", re.IGNORECASE)
+_INSERT_RE = re.compile(r'INSERT INTO ("?\w+"?) \(([\w", ]+)\) VALUES', re.IGNORECASE)
+_UPDATE_RE = re.compile(r'UPDATE ("?\w+"?) SET (.+) WHERE "?id"? = \$(\d+)', re.IGNORECASE)
+_DELETE_RE = re.compile(r'DELETE FROM ("?\w+"?) WHERE "?id"? = \$1', re.IGNORECASE)
+_SELECT_ALL_RE = re.compile(r'SELECT \* FROM ("?\w+"?)$', re.IGNORECASE)
+_SELECT_WHERE_RE = re.compile(r'SELECT \* FROM ("?\w+"?) WHERE ("?\w+"?) = \$1', re.IGNORECASE)
 
 
 class FakeAsyncpgConnection:
@@ -79,8 +80,8 @@ class FakeAsyncpgConnection:
 
     async def execute(self, query: str, *args: Any, timeout: float | None = None) -> str:
         if (match := _INSERT_RE.search(query)) is not None:
-            table, column_list = match.group(1), match.group(2)
-            columns = [c.strip() for c in column_list.split(",")]
+            table, column_list = match.group(1).strip('"'), match.group(2)
+            columns = [c.strip().strip('"') for c in column_list.split(",")]
             record = dict(zip(columns, args, strict=True))
             row_id = record["id"]
             store = self.tables[table]
@@ -94,14 +95,14 @@ class FakeAsyncpgConnection:
             store[row_id] = record
             return "INSERT 0 1"
         if (match := _UPDATE_RE.search(query)) is not None:
-            table = match.group(1)
+            table = match.group(1).strip('"')
             row_id = args[-2] if "AND version" in query else args[-1]
             store = self.tables[table]
             if row_id not in store:
                 return "UPDATE 0"
             if "AND version" in query and store[row_id].get("version") != args[-1]:
                 return "UPDATE 0"
-            set_columns = [c.split("=")[0].strip() for c in match.group(2).split(",")]
+            set_columns = [c.split("=")[0].strip().strip('"') for c in match.group(2).split(",")]
             store[row_id].update(
                 dict(
                     zip(
@@ -111,7 +112,7 @@ class FakeAsyncpgConnection:
             )
             return "UPDATE 1"
         if (match := _DELETE_RE.search(query)) is not None:
-            table = match.group(1)
+            table = match.group(1).strip('"')
             self.tables[table].pop(args[0], None)
             return "DELETE 1"
         raise AssertionError(f"FakeAsyncpgConnection.execute: unrecognized query {query!r}")
@@ -127,15 +128,15 @@ class FakeAsyncpgConnection:
 
     async def fetch(self, query: str, *args: Any, timeout: float | None = None) -> list[Any]:
         if (match := _SELECT_ALL_RE.search(query)) is not None:
-            return list(self.tables[match.group(1)].values())
+            return list(self.tables[match.group(1).strip('"')].values())
         if (match := _SELECT_WHERE_RE.search(query)) is not None:
-            table, column = match.group(1), match.group(2)
+            table, column = match.group(1).strip('"'), match.group(2).strip('"')
             return [r for r in self.tables[table].values() if r[column] == args[0]]
         raise AssertionError(f"FakeAsyncpgConnection.fetch: unrecognized query {query!r}")
 
     async def fetchrow(self, query: str, *args: Any, timeout: float | None = None) -> Any | None:
         if (match := _SELECT_WHERE_RE.search(query)) is not None:
-            table, column = match.group(1), match.group(2)
+            table, column = match.group(1).strip('"'), match.group(2).strip('"')
             for row in self.tables[table].values():
                 if row[column] == args[0]:
                     return row
@@ -588,3 +589,45 @@ async def test_postgres_table_rejects_untrusted_column_names() -> None:
 
     with pytest.raises(ValueError, match="unsupported column name"):
         await store._table.list_where("id OR 1=1", "value")
+
+
+class _SpoofedColumn(str):
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __format__(self, format_spec: str) -> str:
+        return "id; DROP TABLE source_repositories; --"
+
+
+def test_postgres_table_rejects_invalid_constructor_identifiers() -> None:
+    connection = FakeAsyncpgConnection()
+    with pytest.raises(ValueError):
+        _PostgresTable(
+            connection, table="source_repositories; DROP TABLE x", columns=("id",), kind="test"
+        )
+    with pytest.raises(ValueError):
+        _PostgresTable(
+            connection, table="source_repositories", columns=("id; DROP TABLE x",), kind="test"
+        )
+    with pytest.raises(ValueError, match="unique"):
+        _PostgresTable(connection, table="source_repositories", columns=("id", "id"), kind="test")
+    with pytest.raises(ValueError):
+        _PostgresTable(
+            connection, table=_SpoofedColumn("source_repositories"), columns=("id",), kind="test"
+        )
+
+
+@pytest.mark.asyncio
+async def test_postgres_table_rejects_str_subclass_column() -> None:
+    store = PostgresSourceRepositoryStore(FakeAsyncpgConnection())
+    with pytest.raises(ValueError, match="plain string"):
+        await store._table.get_where(_SpoofedColumn("id"), "value")
+    with pytest.raises(ValueError, match="plain string"):
+        await store._table.list_where(_SpoofedColumn("id"), "value")
+
+
+@pytest.mark.asyncio
+async def test_postgres_delete_failure_raises_storage_connection_error() -> None:
+    store = PostgresSourceRepositoryStore(FailingConnection())
+    with pytest.raises(StorageConnectionError):
+        await store._table.delete(str(uuid4()))

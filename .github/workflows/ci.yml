@@ -16,6 +16,22 @@ jobs:
   quality:
     name: Tests and static checks
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vaos_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vaos_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      VAOS_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/vaos_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -45,4 +61,4 @@ jobs:
         run: python -m pip_audit --skip-editable
 
       - name: Run Bandit security checks
-        run: python -m bandit -r src -ll
+        run: python -m bandit --ignore-nosec -r src -ll

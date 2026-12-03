@@ -26,6 +26,7 @@ from src.storage.sqlite.driver import (
     SqliteFindingRepository,
     SqliteSourceFileRepository,
     SqliteSourceRepositoryStore,
+    _SqliteTable,
     close_connection,
     initialize_schema,
     open_connection,
@@ -524,3 +525,49 @@ async def test_sqlite_table_rejects_untrusted_column_names(conn: SqliteConnectio
 
     with pytest.raises(ValueError, match="unsupported column name"):
         await store._table.list_where("id OR 1=1", "value")
+
+
+class _SpoofedColumn(str):
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __format__(self, format_spec: str) -> str:
+        return "id; DROP TABLE source_repositories; --"
+
+
+def test_sqlite_table_rejects_invalid_constructor_identifiers(conn: SqliteConnection) -> None:
+    with pytest.raises(ValueError):
+        _SqliteTable(conn, table="source_repositories; DROP TABLE x", columns=("id",), kind="test")
+    with pytest.raises(ValueError):
+        _SqliteTable(conn, table="source_repositories", columns=("id; DROP TABLE x",), kind="test")
+    with pytest.raises(ValueError, match="unique"):
+        _SqliteTable(conn, table="source_repositories", columns=("id", "id"), kind="test")
+    with pytest.raises(ValueError):
+        _SqliteTable(
+            conn, table=_SpoofedColumn("source_repositories"), columns=("id",), kind="test"
+        )
+
+
+@pytest.mark.asyncio
+async def test_sqlite_table_rejects_str_subclass_column(conn: SqliteConnection) -> None:
+    store = SqliteSourceRepositoryStore(conn)
+    with pytest.raises(ValueError, match="plain string"):
+        await store._table.get_where(_SpoofedColumn("id"), "value")
+    with pytest.raises(ValueError, match="plain string"):
+        await store._table.list_where(_SpoofedColumn("id"), "value")
+
+
+@pytest.mark.asyncio
+async def test_sqlite_delete_failure_raises_storage_connection_error() -> None:
+    connection = open_connection(":memory:")
+    await initialize_schema(connection)
+    store = SqliteSourceRepositoryStore(connection)
+    repository = make_source_repository()
+    await store.add(repository)
+    connection.connection.execute(
+        "CREATE TRIGGER reject_delete BEFORE DELETE ON source_repositories "
+        "BEGIN SELECT RAISE(ABORT, 'delete unavailable'); END"
+    )
+    with pytest.raises(StorageConnectionError):
+        await store._table.delete(str(repository.id))
+    await close_connection(connection)
