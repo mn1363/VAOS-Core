@@ -97,7 +97,7 @@ from src.pipeline.context import PipelineContext
 from src.pipeline.steps import CallableStep, MapStep
 from src.repository.base import RepositoryClient, WorkspaceManager
 
-from .wiring import build_repository_client, build_workspace_manager
+from .repository_access import build_repository_client, build_workspace_manager
 
 
 class _HasRelativePath(Protocol):
@@ -502,7 +502,7 @@ def build_analysis_steps(config: AppConfig) -> list[Step]:
     """Construct the twenty-one `Step`s for real-repository analysis.
 
     Every Port this milestone needs is constructed here from already-existing, already-frozen
-    builders -- `wiring.build_repository_client`/`build_workspace_manager` -- or from direct
+    builders -- `repository_access.build_repository_client`/`build_workspace_manager` -- or from direct
     construction of already-frozen, concrete classes (the five parsers, the six extractors); none
     is looked up through a registry or service locator. The returned steps are meant to be passed
     straight through as `bootstrap(config, extra_steps=build_analysis_steps(config))`. Add

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.bootstrap.architecture_decisions import ArchitectureDecisionWorkflow
+from src.application.architecture_decision_workflow import ArchitectureDecisionWorkflowPort
 from src.core.exceptions import NotFoundError, ValidationError
 
 from .auth import Principal, authenticate, require_repository_access, require_roles
@@ -65,9 +65,9 @@ async def _authorized_decision(request: Request, decision_id: UUID, principal: P
     return decision
 
 
-def _workflow(request: Request) -> ArchitectureDecisionWorkflow:
+def _workflow(request: Request) -> ArchitectureDecisionWorkflowPort:
     workflow = getattr(request.app.state, "architecture_decision_workflow", None)
-    if not isinstance(workflow, ArchitectureDecisionWorkflow):
+    if not isinstance(workflow, ArchitectureDecisionWorkflowPort):
         raise HTTPException(status_code=503, detail="Architecture decision service is unavailable")
     return workflow
 

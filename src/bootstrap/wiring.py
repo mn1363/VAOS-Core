@@ -107,6 +107,22 @@ from src.vector.base import VectorStore
 
 from .errors import BootstrapError
 from .memory_steps import build_memory_aware_step
+from .repository_access import (
+    build_repository_client as _build_repository_client,
+)
+from .repository_access import (
+    build_workspace_manager as _build_workspace_manager,
+)
+
+
+def build_repository_client(config: AppConfig) -> GitRepositoryClient:
+    """Public wiring facade for the configured repository client factory."""
+    return _build_repository_client(config)
+
+
+def build_workspace_manager(config: AppConfig) -> FilesystemWorkspaceManager:
+    """Public wiring facade for the configured workspace manager factory."""
+    return _build_workspace_manager(config)
 
 #: Default `storage.backend` when configuration does not specify one.
 _DEFAULT_STORAGE_BACKEND = "filesystem"
@@ -119,11 +135,8 @@ _DEFAULT_COLLECTOR_BACKEND = "filesystem"
 #: Default `collectors.source` when configuration does not specify one.
 _DEFAULT_COLLECTOR_SOURCE = "."
 #: Default `repository.workspace_root` when configuration does not specify one.
-_DEFAULT_REPOSITORY_WORKSPACE_ROOT = "data/workspaces"
 #: Default `repository.git_executable` when configuration does not specify one.
-_DEFAULT_GIT_EXECUTABLE = "git"
 #: Default `repository.timeout_seconds` when configuration does not specify one.
-_DEFAULT_REPOSITORY_TIMEOUT_SECONDS = 300.0
 #: Default `vector.qdrant.collection_name` when configuration does not specify one.
 _DEFAULT_VECTOR_COLLECTION = "vaos"
 #: Default `vector.qdrant.vector_size` when configuration does not specify one.
@@ -228,38 +241,8 @@ class StorageBundle:
     ) = None
 
 
-def build_repository_client(config: AppConfig) -> GitRepositoryClient:
-    """Construct the concrete `RepositoryClient` for `config`.
-
-    Args:
-        config: Resolved application configuration. Reads `repository.git_executable` (default
-            `"git"`) and `repository.timeout_seconds` (default 300.0).
-
-    Returns:
-        A `GitRepositoryClient` invoking the configured `git` executable. Performs no I/O
-        itself; `git` is only ever invoked by a later `.clone()` call.
-    """
-    git_executable = str(config.get("repository.git_executable", _DEFAULT_GIT_EXECUTABLE))
-    timeout_seconds = float(
-        config.get("repository.timeout_seconds", _DEFAULT_REPOSITORY_TIMEOUT_SECONDS)
-    )
-    return GitRepositoryClient(git_executable, timeout_seconds=timeout_seconds)
 
 
-def build_workspace_manager(config: AppConfig) -> FilesystemWorkspaceManager:
-    """Construct the concrete `WorkspaceManager` for `config`.
-
-    Args:
-        config: Resolved application configuration. Reads `repository.workspace_root` (default
-            `"data/workspaces"`).
-
-    Returns:
-        A `FilesystemWorkspaceManager` rooted at the configured directory, created if it does
-        not already exist -- the same local, synchronous side effect
-        `FilesystemWorkspaceManager.__init__` itself already performs.
-    """
-    root = Path(str(config.get("repository.workspace_root", _DEFAULT_REPOSITORY_WORKSPACE_ROOT)))
-    return FilesystemWorkspaceManager(root)
 
 
 def build_collector(config: AppConfig) -> Collector:

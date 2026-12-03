@@ -101,25 +101,29 @@ def test_no_other_layer_imports_application() -> None:
     module's own `__init__.py` already named `bootstrap` as one of the three layers -- alongside
     `application` and `cli` -- sharing `pipeline`'s own "assemble a flow" gap; Phase 15's own,
     approved contract explicitly authorizes `Bootstrap -> Application`, calling
-    `application.build_pipeline`/`application.run_flow` directly. The original, Phase-14-era
-    form of this test predated `src/bootstrap`'s existence and had no way to distinguish it from
-    a genuinely lower layer; without the exemption it produces a false positive against a
-    dependency this phase's own architecture requires. This is a correction to what this test
-    checks, not to Phase 14's own dependency rule or any Phase 1-14 production code -- neither
-    was touched, mirroring the identical, already-established correction
-    `tests/unit/pipeline/test_dependency_boundaries.py` made for `application` itself in Phase 14.
+    `application.build_pipeline`/`application.run_flow` directly. API route modules are also
+    explicitly authorized delivery adapters: they depend on Application ports, while only the
+    API composition root may depend on Bootstrap. The original Phase-14-era reverse scan
+    predated this delivery boundary and incorrectly treated all API imports as forbidden.
+    This test now checks the actual direction: no inner layer or peer service imports Application;
+    API delivery and Bootstrap are the only authorized outer consumers.
     """
     _bootstrap_root = _SRC_ROOT / "bootstrap"
+    _api_root = _SRC_ROOT / "api"
     for path in _source_files(_SRC_ROOT):
         if _APPLICATION_ROOT in path.parents or path.parent == _APPLICATION_ROOT:
             continue
         if _bootstrap_root in path.parents or path.parent == _bootstrap_root:
+            continue
+        if _api_root in path.parents or path.parent == _api_root:
+            # API route modules are delivery adapters. They must depend on Application ports;
+            # API composition remains the only place that also imports Bootstrap.
             continue
         for module_name in _imported_module_names(path):
             is_application = module_name == "src.application" or module_name.startswith(
                 "src.application."
             )
             assert not is_application, (
-                f"{path} imports 'src.application' -- no Phase 1-13 layer may depend on "
-                "application"
+                f"{path} imports 'src.application' -- only API delivery and Bootstrap "
+                "may depend on Application"
             )

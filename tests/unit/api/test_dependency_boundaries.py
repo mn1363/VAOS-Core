@@ -26,15 +26,13 @@ _FORBIDDEN_PREFIXES = (
     "src.vector",
     "src.memory",
     "src.pipeline",
-    "src.application",
     "src.cli",
     "src.plugins",
 )
 
-#: The API composition root may use bootstrap to construct its managed Runtime, core
-#: configuration/resource contracts, and the Runtime orchestrator. It does not import
-#: application, storage, or other inner layers directly.
-_ALLOWED_PREFIXES = ("src.bootstrap", "src.core", "src.runtime")
+#: API delivery adapters use application contracts. The API composition root may also
+#: use bootstrap and Runtime to construct the application and its managed resources.
+_ALLOWED_PREFIXES = ("src.application", "src.bootstrap", "src.core", "src.runtime")
 
 
 def _source_files(root: Path) -> list[Path]:
@@ -95,3 +93,11 @@ def test_no_other_layer_imports_api() -> None:
         for module_name in _imported_module_names(path):
             is_api = module_name == "src.api" or module_name.startswith("src.api.")
             assert not is_api, f"{path} imports 'src.api' -- no other layer may depend on api"
+
+
+def test_decision_routes_depend_on_application_port_not_bootstrap() -> None:
+    """HTTP route logic depends on the application port, not its composition implementation."""
+    route_module = _API_ROOT / "architecture_decisions.py"
+    imports = _imported_module_names(route_module)
+    assert "src.application.architecture_decision_workflow" in imports
+    assert not any(name == "src.bootstrap" or name.startswith("src.bootstrap.") for name in imports)

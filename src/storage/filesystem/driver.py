@@ -201,6 +201,59 @@ class _JsonCollectionStore:
             data[entity_id] = record
             await asyncio.to_thread(self._write_sync, data)
 
+    async def add_unique(
+        self, entity_id: str, record: dict[str, Any], *, unique_field: str
+    ) -> None:
+        """Atomically insert an entry with an additional unique record field."""
+
+        def _add() -> None:
+            with self._process_lock():
+                data = self._read_sync()
+                if entity_id in data:
+                    raise StorageIntegrityError(
+                        f"{self._kind} with id '{entity_id}' already exists",
+                        details={"id": entity_id, "path": str(self._path)},
+                    )
+                value = record.get(unique_field)
+                if any(existing.get(unique_field) == value for existing in data.values()):
+                    raise StorageIntegrityError(
+                        f"{self._kind} with {unique_field} '{value}' already exists",
+                        details={unique_field: value, "path": str(self._path)},
+                    )
+                data[entity_id] = record
+                self._write_sync(data)
+
+        async with self._lock:
+            await asyncio.to_thread(_add)
+
+    async def update_unique(
+        self, entity_id: str, record: dict[str, Any], *, unique_field: str
+    ) -> None:
+        """Atomically update an entry while preserving uniqueness of a record field."""
+
+        def _update() -> None:
+            with self._process_lock():
+                data = self._read_sync()
+                if entity_id not in data:
+                    raise EntityNotFoundError(
+                        f"{self._kind} with id '{entity_id}' does not exist",
+                        details={"id": entity_id, "path": str(self._path)},
+                    )
+                value = record.get(unique_field)
+                if any(
+                    other_id != entity_id and existing.get(unique_field) == value
+                    for other_id, existing in data.items()
+                ):
+                    raise StorageIntegrityError(
+                        f"{self._kind} with {unique_field} '{value}' already exists",
+                        details={unique_field: value, "path": str(self._path)},
+                    )
+                data[entity_id] = record
+                self._write_sync(data)
+
+        async with self._lock:
+            await asyncio.to_thread(_update)
+
     async def update(self, entity_id: str, record: dict[str, Any]) -> None:
         """Overwrite an existing entry, or raise if `entity_id` does not exist.
 
@@ -338,7 +391,9 @@ class FilesystemSourceRepositoryStore(SourceRepositoryStore):
         Raises:
             StorageIntegrityError: If a repository with the same `id` already exists.
         """
-        await self._collection.add(str(entity.id), source_repository_to_dict(entity))
+        await self._collection.add_unique(
+            str(entity.id), source_repository_to_dict(entity), unique_field="source_uri"
+        )
 
     async def update(self, entity: SourceRepository) -> None:
         """Persist changes to an existing repository.
@@ -349,7 +404,9 @@ class FilesystemSourceRepositoryStore(SourceRepositoryStore):
         Raises:
             EntityNotFoundError: If no repository with `entity.id` currently exists.
         """
-        await self._collection.update(str(entity.id), source_repository_to_dict(entity))
+        await self._collection.update_unique(
+            str(entity.id), source_repository_to_dict(entity), unique_field="source_uri"
+        )
 
     async def delete(self, entity_id: UUID) -> None:
         """Remove a repository by id; a no-op if it does not exist.
