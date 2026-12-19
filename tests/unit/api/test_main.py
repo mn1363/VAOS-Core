@@ -17,6 +17,15 @@ import pytest
 import src.api.main as api_main
 from fastapi.testclient import TestClient
 
+
+@pytest.fixture(autouse=True)
+def _reset_auth_rate_limit_state() -> None:
+    from src.api.auth import _AUTH_FAILURES, _AUTH_FAILURES_LOCK
+
+    with _AUTH_FAILURES_LOCK:
+        _AUTH_FAILURES.clear()
+
+
 # --------------------------------------------------------------------------------------
 # health() -- the plain coroutine, with no HTTP involved
 # --------------------------------------------------------------------------------------
@@ -548,6 +557,10 @@ def test_api_authentication_reads_credentials_from_protected_file(
     import json
     import os
 
+    if os.name == "nt":
+        from src.api import auth as api_auth
+
+        monkeypatch.setattr(api_auth, "_validate_windows_credential_acl", lambda _path: None)
     token = "file-backed-reader-token-00000000000000000000000000000000"
     credentials_path = tmp_path / "api-credentials.json"
     credentials_path.write_text(
@@ -631,10 +644,15 @@ def test_file_credential_revocation_takes_effect_on_next_authentication(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import json
+    import os
 
     from fastapi import HTTPException
     from src.api.auth import authenticate
 
+    if os.name == "nt":
+        from src.api import auth as api_auth
+
+        monkeypatch.setattr(api_auth, "_validate_windows_credential_acl", lambda _path: None)
     token = "revocable-file-token-00000000000000000000000000000000"
     credentials_path = tmp_path / "api-credentials.json"
     record = {
@@ -659,3 +677,81 @@ def test_file_credential_revocation_takes_effect_on_next_authentication(
         asyncio.run(authenticate(authorization=f"Bearer {token}"))
     assert exc_info.value.status_code == 401
     assert exc_info.value.detail["code"] == "unauthorized"
+
+
+def test_api_authentication_rate_limits_repeated_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "VAOS_API_CREDENTIALS",
+        '[{"token":"rate-limit-reader-token-00000000000000000000000000000000","subject":"reader","roles":["reader"],"repositories":["00000000-0000-0000-0000-000000000111"]}]',
+    )
+    client = TestClient(api_main.create_app(runtime_factory=lambda: _empty_runtime()))
+    path = "/api/v1/architecture-decisions?repository_id=00000000-0000-0000-0000-000000000111"
+    for _ in range(5):
+        response = client.get(path, headers={"Authorization": "Bearer " + "X" * 48})
+        assert response.status_code == 401
+    limited = client.get(path, headers={"Authorization": "Bearer " + "X" * 48})
+    assert limited.status_code == 429
+    assert limited.json()["detail"]["code"] == "too_many_authentication_attempts"
+    assert limited.headers["Retry-After"]
+
+
+def test_auth_rate_limiter_bounds_client_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.api import auth as api_auth
+
+    monkeypatch.setattr(api_auth, "_AUTH_FAILURE_MAX_CLIENTS", 2)
+    api_auth._record_auth_failure("client-one")
+    api_auth._record_auth_failure("client-two")
+    api_auth._record_auth_failure("client-three")
+
+    assert len(api_auth._AUTH_FAILURES) == 2
+    assert "client-one" not in api_auth._AUTH_FAILURES
+    assert "client-two" in api_auth._AUTH_FAILURES
+    assert "client-three" in api_auth._AUTH_FAILURES
+
+
+def test_windows_acl_rejects_unsupported_access_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from src.api import auth as api_auth
+
+    class FakeDacl:
+        def GetAceCount(self) -> int:
+            return 1
+
+        def GetAce(self, _index: int) -> tuple[tuple[int, int], int, str]:
+            return ((1, 0), 0, "unapproved-sid")
+
+    class FakeDescriptor:
+        def GetSecurityDescriptorControl(self) -> tuple[int, int]:
+            return (4, 0)
+
+        def GetSecurityDescriptorOwner(self) -> str:
+            return "system-sid"
+
+        def GetSecurityDescriptorDacl(self) -> FakeDacl:
+            return FakeDacl()
+
+    fake_security = SimpleNamespace(
+        OWNER_SECURITY_INFORMATION=1,
+        DACL_SECURITY_INFORMATION=2,
+        SE_DACL_PROTECTED=4,
+        ACCESS_ALLOWED_ACE_TYPE=0,
+        INHERITED_ACE=16,
+        GetFileSecurity=lambda _path, _flags: FakeDescriptor(),
+        LookupAccountName=lambda _system, account: (
+            {
+                "NT AUTHORITY\\SYSTEM": "system-sid",
+                "BUILTIN\\Administrators": "administrators-sid",
+                "NT SERVICE\\VAOSApi": "service-sid",
+            }[account],
+            None,
+            None,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "win32security", fake_security)
+
+    with pytest.raises(ValueError, match="unsupported access entry"):
+        api_auth._validate_windows_credential_acl(Path("credentials.json"))
